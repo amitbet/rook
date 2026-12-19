@@ -133,3 +133,52 @@ fn leaving_while_moving_logs_no_errors() {
     let errors: Vec<_> = game.logs.iter().filter(|l| l.level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// Where every block of the sample's stack is.
+fn blocks(game: &Game) -> Vec<Vec3> {
+    let w = game.host.server().runtime().world();
+    let dom = &w.dom;
+    let stack = dom
+        .find_first_child(
+            dom.find_service("Workspace").expect("workspace"),
+            "Stack",
+            false,
+        )
+        .expect("stack");
+    dom.children(stack)
+        .iter()
+        .map(|&b| dom.cframe_property(b, "CFrame").expect("cframe").position)
+        .collect()
+}
+
+#[test]
+fn a_viewer_walking_into_the_stack_knocks_it_over() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.open("a");
+    game.message("a", r#"{"t":"join","name":"Alice","binary":true}"#);
+    for _ in 0..60 {
+        game.tick(1.0 / 60.0);
+    }
+    let before = blocks(&game);
+    // Walk along the stack's bottom row at 16 studs/s: poses at 30 Hz,
+    // ticks at 30 Hz, as Rook Play and the agent send them. The character
+    // faces +X (its look vector, -Z of its rotation, turned to +X).
+    let mut x = 18.0_f32;
+    while x < 34.0 {
+        x += 16.0 / 30.0;
+        let msg =
+            json!({"t":"pose","cf":[x,3.0,-20.0, 0,0,1, 0,1,0, -1,0,0],"lv":[16,0,0],"av":[0,0,0]});
+        game.message("a", &msg.to_string());
+        game.tick(1.0 / 30.0);
+    }
+    for _ in 0..30 {
+        game.tick(1.0 / 30.0);
+    }
+    let after = blocks(&game);
+    let moved = before
+        .iter()
+        .zip(&after)
+        .filter(|(b, a)| (**a - **b).length() > 1.0)
+        .count();
+    assert!(moved >= 6, "{moved} of {} blocks moved", before.len());
+}

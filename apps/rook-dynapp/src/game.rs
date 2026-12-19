@@ -56,6 +56,19 @@ struct Client {
     name: String,
     player: InstanceId,
     binary: bool,
+    /// The newest pose the viewer sent and the root it moves, not yet
+    /// walked to.
+    pose: Option<Pose>,
+    /// Where the last delivered pose put the root.
+    shown: Option<CFrame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pose {
+    part: InstanceId,
+    cframe: CFrame,
+    linear: Vec3,
+    angular: Vec3,
 }
 
 pub struct Game {
@@ -217,6 +230,8 @@ impl Game {
             name: name.clone(),
             player,
             binary: msg["binary"].as_bool().unwrap_or(false),
+            pose: None,
+            shown: None,
         });
         self.collect_logs();
         let dom = &self.host.server().runtime().world().dom;
@@ -240,6 +255,35 @@ impl Game {
         sends
     }
 
+    /// Move each viewer's root `alpha` of the way from where it was shown to
+    /// its newest pose, before a step: a tick's poses are spread over its
+    /// steps, so the server's copy walks (and pushes what it meets) at the
+    /// viewer's pace instead of jumping once a tick.
+    fn walk(&mut self, alpha: f32) {
+        for index in 0..self.clients.len() {
+            let Some(pose) = self.clients[index].pose else {
+                continue;
+            };
+            let cframe = match self.clients[index].shown {
+                Some(from) if alpha < 1.0 => from.lerp(pose.cframe, alpha),
+                _ => pose.cframe,
+            };
+            if alpha >= 1.0 {
+                self.clients[index].pose = None;
+                self.clients[index].shown = Some(pose.cframe);
+            }
+            self.host.deliver(
+                index,
+                ToServer::Pose {
+                    part: pose.part,
+                    cframe,
+                    linear: pose.linear,
+                    angular: pose.angular,
+                },
+            );
+        }
+    }
+
     /// Where the viewer's own simulation put its character.
     fn pose(&mut self, conn: &str, msg: &Json) {
         let Some(index) = self.index(conn) else {
@@ -259,15 +303,12 @@ impl Game {
             })
         };
         if let Some(part) = root {
-            self.host.deliver(
-                index,
-                ToServer::Pose {
-                    part,
-                    cframe,
-                    linear,
-                    angular,
-                },
-            );
+            self.clients[index].pose = Some(Pose {
+                part,
+                cframe,
+                linear,
+                angular,
+            });
         }
     }
 
@@ -293,12 +334,13 @@ impl Game {
     /// viewer should hear.
     pub fn tick(&mut self, dt: f64) -> Vec<Out> {
         self.behind = (self.behind + dt.clamp(0.0, 1.0)).min(STEP * f64::from(MAX_STEPS));
-        let mut stepped = false;
-        while self.behind + 1e-9 >= STEP {
-            self.behind -= STEP;
+        let steps = (self.behind / STEP + 1e-9).floor() as u32;
+        self.behind -= f64::from(steps) * STEP;
+        for step in 1..=steps {
+            self.walk(step as f32 / steps as f32);
             self.host.step();
-            stepped = true;
         }
+        let stepped = steps > 0;
         // Remote calls, effects and ownership aren't for a viewer, but the
         // host keeps them until taken.
         let _ = self.host.outgoing();

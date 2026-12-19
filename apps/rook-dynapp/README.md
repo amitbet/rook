@@ -20,7 +20,8 @@ repository (`apps/rook-server/build.mjs`) and pins a commit of this branch.
   JSON for structure and properties and a binary frame of CFrames per tick
   (`src/view.rs` documents the format). The viewer simulates its own
   character, as a Rook client does, and sends poses the server takes
-  through network ownership. LocalScripts and GUI don't run in a viewer.
+  through network ownership; a tick's poses are spread over its steps.
+  LocalScripts and GUI don't run in a viewer.
 - **A sandbox.** `src/platform.rs` gives the engine no files, no threads,
   no network and no credential store. Content answers from Rook's built-in
   knowledge only and every web domain is off, so nothing reaches Roblox.
@@ -33,7 +34,9 @@ Kept small so they can go upstream:
 - `rook-content`: no ISPC texture compressor on WebAssembly (images stay
   RGBA8; a server never uploads textures).
 - `rook-physics`: on WebAssembly, Rayon's global pool uses the calling
-  thread as its only worker.
+  thread as its only worker. On a server, a client's character walks to
+  each pose it sends (a kinematic target) instead of being teleported there,
+  so it pushes the loose parts it walks into rather than nudging them.
 - `rook-lua`: asset ids pass to Luau as numbers (`mlua::Integer` is 32-bit
   on wasm32); a collected instance drops its pending Debris/ForceField
   destroy (a destroyed character's ForceField job read a freed id).

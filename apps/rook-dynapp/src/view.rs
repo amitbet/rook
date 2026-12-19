@@ -58,6 +58,7 @@ const PROPERTIES: &[(&str, &[&str])] = &[
             "Transparency",
             "Material",
             "CanCollide",
+            "Anchored",
             "Shape",
         ],
     ),

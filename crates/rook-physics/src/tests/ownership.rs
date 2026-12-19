@@ -283,3 +283,33 @@ fn a_set_owner_lasts_until_the_assembly_changes() {
     physics.forget_network_owner(player);
     assert_eq!(physics.network_setting(&dom, a), None, "its player left");
 }
+
+#[test]
+fn a_clients_character_walking_into_a_loose_block_pushes_it() {
+    // The server's copy of a client's character moves where the client's
+    // updates put it; walking into a loose block shoves it along, as it
+    // would if the server simulated the walker, not just out of the way of
+    // a body that appears inside it.
+    let mut dom = Dom::new();
+    floor(&mut dom);
+    let (model, walker) = owned_block(&mut dom, Vec3::new(-6.0, 1.5, 0.0));
+    let loose = block(&mut dom, Vec3::new(-2.0, 1.5, 0.0), false);
+    let mut physics = Physics::with_authority(Authority::Except(vec![model]));
+    run(&mut physics, &mut dom, 0.5);
+    let start = position(&dom, loose);
+    // 16 studs/s along +X for half a second, one update a step.
+    for i in 1..=30 {
+        let x = -6.0 + 16.0 * i as f32 / 60.0;
+        set(
+            &mut dom,
+            walker,
+            "CFrame",
+            Value::CFrame(CFrame::from_position(Vec3::new(x, 1.5, 0.0))),
+        );
+        run(&mut physics, &mut dom, 1.0 / 60.0);
+    }
+    let moved = position(&dom, loose).x - start.x;
+    // The walker's front reached x = 3, so the block was pushed until its
+    // back was there: about 4 studs.
+    assert!(moved > 3.0, "the block moved {moved} studs");
+}
