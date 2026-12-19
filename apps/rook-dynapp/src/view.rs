@@ -17,6 +17,10 @@
 //! - `{"t":"cf","d":[h, 12 numbers, h, ...]}`: CFrames, as in the binary
 //!   frame.
 //!
+//! The welcome (`{"t":"welcome","you","name","step","input":true}`) and,
+//! for viewers that send input, the per-tick `{"t":"ack","seq"}` come from
+//! the game (`game.rs`).
+//!
 //! Binary CFrame frame, little-endian: `u8 1`, three zero bytes, `u32 count`,
 //! then per entry `u32 handle` and 12 `f32`: position, then the rotation's
 //! X, Y and Z axes (its columns).

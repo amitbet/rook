@@ -61,6 +61,11 @@ struct Client {
     pose: Option<Pose>,
     /// Where the last delivered pose put the root.
     shown: Option<CFrame>,
+    /// The viewer sends input and the server walks its character (it
+    /// joined with `"input": true`), rather than sending poses.
+    input: bool,
+    /// The newest input applied.
+    seq: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,6 +206,10 @@ impl Game {
                 self.pose(conn, &msg);
                 Vec::new()
             }
+            Some("input") => {
+                self.input(conn, &msg);
+                Vec::new()
+            }
             Some("chat") => self.chat(conn, &msg),
             _ => Vec::new(),
         }
@@ -232,12 +241,14 @@ impl Game {
             binary: msg["binary"].as_bool().unwrap_or(false),
             pose: None,
             shown: None,
+            input: msg["input"].as_bool().unwrap_or(false),
+            seq: 0,
         });
         self.collect_logs();
         let dom = &self.host.server().runtime().world().dom;
         let you = self.view.handle(player);
         let mut out = Vec::new();
-        let welcome = json!({"t":"welcome","you":you,"name":name,"step":STEP});
+        let welcome = json!({"t":"welcome","you":you,"name":name,"step":STEP,"input":true});
         out.push(welcome);
         out.extend(self.view.snapshot(dom));
         let mut sends: Vec<Out> = out
@@ -281,6 +292,78 @@ impl Game {
                     angular: pose.angular,
                 },
             );
+        }
+    }
+
+    /// How an input viewer wants its character to move: `move` is a world
+    /// direction `[x, z]` (at most 1 long), `jump` whether jump is held,
+    /// `seq` the input's number, echoed in an `ack` after each tick. The
+    /// server's Humanoid walks the character, as Player:Move and the jump
+    /// key do on a Roblox client: Rook Play can't simulate physics, so it
+    /// predicts and the server decides.
+    fn input(&mut self, conn: &str, msg: &Json) {
+        let Some(index) = self.index(conn) else {
+            return;
+        };
+        if !self.clients[index].input {
+            return;
+        }
+        if let Some(seq) = msg["seq"].as_u64() {
+            self.clients[index].seq = self.clients[index].seq.max(seq);
+        }
+        let mv = msg["move"].as_array();
+        let at = |i: usize| {
+            mv.and_then(|a| a.get(i))
+                .and_then(Json::as_f64)
+                .filter(|f| f.is_finite())
+                .unwrap_or(0.0) as f32
+        };
+        let direction = Vec3::new(at(0), 0.0, at(1)).clamp_length_max(1.0);
+        let jump = msg["jump"].as_bool().unwrap_or(false);
+        let player = self.clients[index].player;
+        let mut w = self.host.server().runtime().world_mut();
+        let Some(humanoid) = w
+            .dom
+            .ref_property(player, "Character")
+            .and_then(|c| w.dom.find_first_child_of_class(c, "Humanoid"))
+        else {
+            return;
+        };
+        let _ = w.dom.set_property_by_name(
+            humanoid,
+            "MoveDirection",
+            rook_types::Value::Vector3(rook_types::Vector3(direction)),
+        );
+        if jump {
+            let _ = w
+                .dom
+                .set_property_by_name(humanoid, "Jump", rook_types::Value::Bool(true));
+        }
+    }
+
+    /// Input viewers' characters are the server's to simulate: set again
+    /// whenever the character is new or a joint change made it automatic.
+    fn own_input_characters(&self) {
+        let players: Vec<InstanceId> = (self.clients.iter())
+            .filter(|c| c.input)
+            .map(|c| c.player)
+            .collect();
+        if players.is_empty() {
+            return;
+        }
+        let mut w = self.host.server().runtime().world_mut();
+        for player in players {
+            let root = w.dom.ref_property(player, "Character").and_then(|c| {
+                w.dom
+                    .find_first_child(c, "HumanoidRootPart", false)
+                    .or_else(|| w.dom.ref_property(c, "PrimaryPart"))
+            });
+            if let Some(root) = root
+                && rook_lua::network_owner(&mut w, root).is_some()
+            {
+                let w = &mut *w;
+                w.physics.set_network_owner(&w.dom, root, Some(None));
+            }
         }
     }
 
@@ -336,6 +419,9 @@ impl Game {
         self.behind = (self.behind + dt.clamp(0.0, 1.0)).min(STEP * f64::from(MAX_STEPS));
         let steps = (self.behind / STEP + 1e-9).floor() as u32;
         self.behind -= f64::from(steps) * STEP;
+        if steps > 0 {
+            self.own_input_characters();
+        }
         for step in 1..=steps {
             self.walk(step as f32 / steps as f32);
             self.host.step();
@@ -382,6 +468,16 @@ impl Game {
             }
         }
         self.view.forget(&destroyed);
+        // After the tick's changes, which the viewer applies first: the
+        // newest input this state has seen, for its prediction.
+        if stepped {
+            for client in self.clients.iter().filter(|c| c.input) {
+                out.push(Out {
+                    conn: client.conn.clone(),
+                    frame: Frame::Text(json!({"t":"ack","seq":client.seq}).to_string()),
+                });
+            }
+        }
         out
     }
 

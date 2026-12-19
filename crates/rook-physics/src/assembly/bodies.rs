@@ -50,11 +50,11 @@ fn saved_mass(saved: &rook_types::SavedMass, mass: f32) -> MassProperties {
 const SLEEP_SPEED: f32 = 0.33;
 const SLEEP_AFTER: f32 = 0.5;
 
-/// How far a client's character may move between two of its updates and
-/// still walk there on the server (see [`Physics::teleport`]); farther is a
-/// teleport. A client sends one every frame or few, and nothing walks 8
-/// studs in that.
-const WALK_STEP: f32 = 8.0;
+/// How far a client's character may move in a step and still walk there on
+/// the server (see [`Physics::teleport`]); farther is a teleport. Walking is
+/// about a quarter stud a step and a long fall two; 2 studs a step is 120
+/// studs/s, and a kinematic body pushes at whatever speed it moves.
+const WALK_STEP: f32 = 2.0;
 /// Nor does an assembly sleep while it speeds up or slows down at this
 /// many studs/s² or more, however slow it is (observed: a block pushed at
 /// 0.24 sleeps, at 0.25 never does). Rapier has no such rule, so stepping

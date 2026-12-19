@@ -18,10 +18,18 @@ repository (`apps/rook-server/build.mjs`) and pins a commit of this branch.
 - **Viewers, not Rook clients.** Each WebSocket on `/play` joins as a
   player. Its replication stream (`rook-net`'s `Source`) is translated into
   JSON for structure and properties and a binary frame of CFrames per tick
-  (`src/view.rs` documents the format). The viewer simulates its own
-  character, as a Rook client does, and sends poses the server takes
-  through network ownership; a tick's poses are spread over its steps.
-  LocalScripts and GUI don't run in a viewer.
+  (`src/view.rs` documents the format). LocalScripts and GUI don't run in
+  a viewer.
+- **The server walks viewers' characters.** A viewer can't simulate
+  physics, so one that joins with `"input": true` sends input (`{"t":
+  "input", "seq", "move": [x, z], "jump"}`), its character is the
+  server's (`SetNetworkOwner(nil)`), and Rook's Humanoid walks it from
+  `MoveDirection` and `Jump`: pushing, ramps, moving platforms and scripts'
+  WalkSpeed work as for any server-simulated character. After each tick
+  the server sends `{"t":"ack","seq"}`, the newest input that state has
+  seen, so the viewer can correct its prediction. A viewer that doesn't
+  ask for input sends poses instead, as a Rook client does, which the
+  server takes through network ownership.
 - **A sandbox.** `src/platform.rs` gives the engine no files, no threads,
   no network and no credential store. Content answers from Rook's built-in
   knowledge only and every web domain is off, so nothing reaches Roblox.

@@ -182,3 +182,68 @@ fn a_viewer_walking_into_the_stack_knocks_it_over() {
         .count();
     assert!(moved >= 6, "{moved} of {} blocks moved", before.len());
 }
+
+fn root_of(game: &Game) -> Vec3 {
+    let w = game.host.server().runtime().world();
+    let dom = &w.dom;
+    let character = dom
+        .ref_property(game.clients[0].player, "Character")
+        .expect("character");
+    let root = dom
+        .find_first_child(character, "HumanoidRootPart", false)
+        .expect("root");
+    dom.cframe_property(root, "CFrame")
+        .expect("cframe")
+        .position
+}
+
+#[test]
+fn an_input_viewer_walks_on_the_server_and_pushes_the_stack() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.open("a");
+    let out = game.message(
+        "a",
+        r#"{"t":"join","name":"Alice","binary":true,"input":true}"#,
+    );
+    assert_eq!(
+        texts(&out, "a")[0]["input"],
+        true,
+        "the welcome offers input"
+    );
+    for _ in 0..30 {
+        game.tick(1.0 / 30.0);
+    }
+    let start = root_of(&game);
+    let before = blocks(&game);
+    // Walk to the stack's -X side, then into it, sending input at 30 Hz.
+    let mut seq = 0;
+    let mut acked = 0;
+    for tick in 0..240 {
+        let at = root_of(&game);
+        let goal = if tick < 120 {
+            Vec3::new(20.0, at.y, -20.0)
+        } else {
+            Vec3::new(40.0, at.y, -20.0)
+        };
+        let d = (goal - at).normalize_or_zero();
+        seq += 1;
+        let msg = json!({"t":"input","seq":seq,"move":[d.x, d.z],"jump":false});
+        game.message("a", &msg.to_string());
+        for m in texts(&game.tick(1.0 / 30.0), "a") {
+            if m["t"] == "ack" {
+                acked = m["seq"].as_u64().unwrap();
+            }
+        }
+    }
+    assert_eq!(acked, seq, "every tick acknowledges the newest input");
+    let at = root_of(&game);
+    assert!((at - start).length() > 20.0, "walked from {start} to {at}");
+    let after = blocks(&game);
+    let moved: Vec<f32> = before
+        .iter()
+        .zip(&after)
+        .map(|(b, a)| (*a - *b).length())
+        .collect();
+    let pushed = moved.iter().filter(|&&d| d > 1.0).count();
+    assert!(pushed >= 3, "{pushed} blocks moved: {moved:?}");
+}
