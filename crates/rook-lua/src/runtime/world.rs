@@ -471,6 +471,9 @@ impl World {
         self.movement.forget(id);
         self.styles.forget(id);
         self.input.forget(id);
+        // A Debris or ForceField destroy due later has nothing left to do.
+        self.scheduler
+            .cancel(|job| matches!(job, Job::Destroy(d) if *d == id));
     }
 
     /// The roll `camera` is drawn with (`Camera:SetRoll`), in radians.

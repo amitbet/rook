@@ -44,13 +44,24 @@ impl Image {
     /// takes one block, its edge pixels repeated). An image already in
     /// blocks, or whose sides aren't multiples of 4, stays as it is.
     pub fn compressed(self, encoding: Encoding) -> Self {
-        if self.encoding != Encoding::Rgba8
+        // No ISPC on WebAssembly: the image stays RGBA8, which every
+        // consumer accepts (a server never uploads textures).
+        if cfg!(target_family = "wasm")
+            || self.encoding != Encoding::Rgba8
             || encoding == Encoding::Rgba8
             || !self.width.is_multiple_of(4)
             || !self.height.is_multiple_of(4)
         {
             return self;
         }
+        #[cfg(target_family = "wasm")]
+        return self;
+        #[cfg(not(target_family = "wasm"))]
+        self.compress_blocks(encoding)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn compress_blocks(self, encoding: Encoding) -> Self {
         profiling::scope!("compress image");
         let mips = self
             .mips

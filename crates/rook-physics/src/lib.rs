@@ -64,6 +64,17 @@ pub fn size_worker_pool(threads: usize) {
     SIZED.call_once(|| {
         // Fails only if something else built the global pool first; then
         // that size stands.
+        // WebAssembly without threads (a DynApp-hosted server): the calling
+        // thread is the pool's only worker, so nothing is spawned.
+        #[cfg(target_family = "wasm")]
+        let _ = (
+            threads,
+            rapier3d::rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .use_current_thread()
+                .build_global(),
+        );
+        #[cfg(not(target_family = "wasm"))]
         let _ = rapier3d::rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .thread_name(|i| format!("physics-{i}"))

@@ -135,6 +135,48 @@ impl ServerHost {
         ))
     }
 
+    /// Client `index` left: `Players.PlayerRemoving` fires with its Player,
+    /// then its character and Player are destroyed. Later clients move down
+    /// one index, as their invokes in flight do.
+    pub fn leave(&mut self, index: usize) {
+        if index >= self.clients.len() {
+            return;
+        }
+        let link = self.clients.remove(index);
+        let player = link.player;
+        self.calls.retain(|_, (i, _)| *i != index);
+        for (i, _) in self.calls.values_mut() {
+            if *i > index {
+                *i -= 1;
+            }
+        }
+        self.spawning.retain(|&p| p != player);
+        self.dead.retain(|_, (p, _)| *p != player);
+        let players = self.server.runtime().world().dom.find_service("Players");
+        if let Some(players) = players
+            && let Ok(ud) = self.server.runtime().push_instance(player)
+        {
+            self.server
+                .runtime()
+                .fire_event(players, "PlayerRemoving", ud);
+            self.server.runtime().drain_deferred();
+        }
+        // Destroyed as a script's `Destroy()` would, with its signals.
+        let character = {
+            let w = self.server.runtime().world();
+            w.dom.ref_property(player, "Character")
+        };
+        if let Some(character) = character {
+            self.server.runtime().destroy(character);
+        }
+        self.server.runtime().destroy(player);
+        self.server
+            .runtime()
+            .world_mut()
+            .client_players
+            .remove(&player);
+    }
+
     /// One frame of the server: players whose looks arrived and dead ones
     /// whose `Players.RespawnTime` passed spawn first, and characters that
     /// died during it are noticed after.

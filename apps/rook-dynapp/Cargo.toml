@@ -1,0 +1,36 @@
+[package]
+name = "rook-dynapp"
+description = "Rook's server as a DynApp-hosted WebAssembly server, with a protocol for browser viewers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+# cdylib: the wasm32-wasip1 reactor the DynApp agent runs; rlib: native tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rook-engine.workspace = true
+rook-platform.workspace = true
+rook-content.workspace = true
+rook-dom.workspace = true
+rook-lua.workspace = true
+rook-physics.workspace = true
+rook-net.workspace = true
+rook-types.workspace = true
+rook-reflection.workspace = true
+rbx_types.workspace = true
+glam.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# The DynApp Wasm server SDK (ticks and binary WebSocket frames).
+dynapp-wasmserver = { git = "https://github.com/amitbet/dynapp-agent", rev = "e467d01ecfda2d834fe453a3362812cbcd3b46d9" }
+
+[lints]
+workspace = true

@@ -14,7 +14,6 @@ base64.workspace = true
 bcdec_rs.workspace = true
 blake3.workspace = true
 image.workspace = true
-intel_tex_2.workspace = true
 md5.workspace = true
 profiling.workspace = true
 rbx_dom_weak.workspace = true
@@ -32,6 +31,10 @@ zstd.workspace = true
 
 [dev-dependencies]
 rook-platform = { workspace = true, features = ["native"] }
+
+# ISPC has no WebAssembly backend; a wasm build keeps images as RGBA8.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+intel_tex_2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

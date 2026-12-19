@@ -1172,6 +1172,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "dynapp-wasmserver"
+version = "0.1.0"
+source = "git+https://github.com/amitbet/dynapp-agent?rev=e467d01ecfda2d834fe453a3362812cbcd3b46d9#e467d01ecfda2d834fe453a3362812cbcd3b46d9"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2388,8 +2397,6 @@ dependencies = [
 [[package]]
 name = "mlua"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a7ae6b65bf54b7fdd4cf5b6f44f60862350ebf3fe3779b3a9cc005e7fa14f81"
 dependencies = [
  "bstr",
  "either",
@@ -3855,6 +3862,29 @@ dependencies = [
  "rustc-hash 2.1.3",
  "slotmap",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rook-dynapp"
+version = "0.8.0"
+dependencies = [
+ "dynapp-wasmserver",
+ "glam 0.33.12",
+ "rbx_types",
+ "rook-content",
+ "rook-dom",
+ "rook-engine",
+ "rook-lua",
+ "rook-net",
+ "rook-physics",
+ "rook-platform",
+ "rook-reflection",
+ "rook-types",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

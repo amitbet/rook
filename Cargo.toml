@@ -268,3 +268,18 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
+# The DynApp-hosted server module (apps/rook-dynapp): small enough for the
+# agent's entry limit, with no debug info to ship.
+[profile.dynapp]
+inherits = "release"
+debug = false
+strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+
+# mlua with its heap dump left out on WASI (no tmpfile there): the
+# DynApp-hosted server build (apps/rook-dynapp/README.md).
+[patch.crates-io]
+mlua = { path = "vendor/mlua" }
