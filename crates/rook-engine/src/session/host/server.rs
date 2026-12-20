@@ -20,6 +20,10 @@ pub struct ServerHost {
     /// its own number for the call.
     pub(super) calls: FxHashMap<u64, (usize, u64)>,
     pub(super) next_call: u64,
+    /// Invokes the server's scripts sent to a client, by the server's
+    /// number: the client index, the only one whose reply resumes it (a
+    /// client in another process could otherwise answer another's).
+    pub(super) invoked: FxHashMap<u64, usize>,
     /// Players whose first character spawns at the start of a step, once
     /// their look has arrived.
     pub(super) spawning: Vec<InstanceId>,
@@ -38,6 +42,7 @@ impl ServerHost {
             clients: Vec::new(),
             calls: FxHashMap::default(),
             next_call: 0,
+            invoked: FxHashMap::default(),
             spawning: Vec::new(),
             dead: FxHashMap::default(),
         }
@@ -53,6 +58,15 @@ impl ServerHost {
 
     pub fn player(&self, client: usize) -> Option<InstanceId> {
         self.clients.get(client).map(|c| c.player)
+    }
+
+    /// Whether client `client` can see server instance `id` (it and its
+    /// ancestors replicate to it): what it may name in what it sends.
+    pub fn sees(&self, client: usize, id: InstanceId) -> bool {
+        let Some(link) = self.clients.get(client) else {
+            return false;
+        };
+        link.source.visible(&self.server.runtime().world().dom, id)
     }
 
     /// A player joins: the server gets a Player (with an empty Backpack and
@@ -146,6 +160,12 @@ impl ServerHost {
         let player = link.player;
         self.calls.retain(|_, (i, _)| *i != index);
         for (i, _) in self.calls.values_mut() {
+            if *i > index {
+                *i -= 1;
+            }
+        }
+        self.invoked.retain(|_, i| *i != index);
+        for i in self.invoked.values_mut() {
             if *i > index {
                 *i -= 1;
             }
@@ -329,7 +349,10 @@ impl ServerHost {
                 }
                 RemoteKind::InvokeClient { player, call } => {
                     match self.clients.iter().position(|c| c.player == player) {
-                        Some(i) => send(i, RemoteKind::InvokeClient { player, call }),
+                        Some(i) => {
+                            self.invoked.insert(call, i);
+                            send(i, RemoteKind::InvokeClient { player, call });
+                        }
                         None => self.server.runtime().deliver_reply(
                             call,
                             false,
@@ -450,7 +473,12 @@ impl ServerHost {
                         );
                     }
                 }
-                RemoteKind::Reply { call, ok } => rt.deliver_reply(call, ok, &args),
+                RemoteKind::Reply { call, ok } => {
+                    if self.invoked.get(&call) == Some(&index) {
+                        self.invoked.remove(&call);
+                        rt.deliver_reply(call, ok, &args);
+                    }
+                }
                 RemoteKind::FireClient { .. }
                 | RemoteKind::FireAllClients
                 | RemoteKind::InvokeClient { .. } => {}

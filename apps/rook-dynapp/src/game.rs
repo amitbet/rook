@@ -8,7 +8,8 @@ use glam::{Mat3, Vec3};
 use rook_content::Resolver;
 use rook_content::resolver::{Config, ProviderKind};
 use rook_dom::InstanceId;
-use rook_engine::session::host::{ServerHost, ToServer};
+use rook_engine::session::host::{ServerHost, ToClient, ToServer};
+use rook_engine::session::wire;
 use rook_engine::{DataModel, Options};
 use rook_lua::MessageType;
 use rook_platform::endpoints::Endpoints;
@@ -29,6 +30,13 @@ const MAX_STEPS: u32 = 6;
 const MAX_CHAT: usize = 200;
 /// Longest player name.
 const MAX_NAME: usize = 20;
+/// Largest binary frame a full client may send: a tick's poses, clicks and
+/// remote calls fit many times over.
+const MAX_CLIENT_FRAME: usize = 256 << 10;
+/// Farthest from the origin, and fastest, a full client's pose may put a
+/// part (a corrupt or hostile pose must not reach physics).
+const MAX_POSE_DISTANCE: f32 = 1e6;
+const MAX_POSE_SPEED: f32 = 1e4;
 
 /// Something to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,13 +67,18 @@ struct Client {
     /// The newest pose the viewer sent and the root it moves, not yet
     /// walked to.
     pose: Option<Pose>,
-    /// Where the last delivered pose put the root.
-    shown: Option<CFrame>,
+    /// Where the last delivered pose put its part, and that part.
+    shown: Option<(InstanceId, CFrame)>,
     /// The viewer sends input and the server walks its character (it
     /// joined with `"input": true`), rather than sending poses.
     input: bool,
     /// The newest input applied.
     seq: u64,
+    /// A Rook client (`rook_engine`'s `ClientHost`, in a browser) speaking
+    /// the binary session protocol (`rook_engine::session::wire`): it gets
+    /// Rook's replication stream instead of the view, and simulates its
+    /// own character.
+    full: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,12 +232,20 @@ impl Game {
         if self.index(conn).is_some() || !self.lobby.iter().any(|c| c == conn) {
             return Vec::new();
         }
+        let full = msg["client"].as_str() == Some("rook");
+        if full && let Err(e) = check_wire(msg) {
+            let err = json!({"t":"error","message":e,"wire":wire::VERSION,"db":db_hex()});
+            return vec![Out {
+                conn: conn.to_owned(),
+                frame: Frame::Text(err.to_string()),
+            }];
+        }
         let name = clean_name(msg["name"].as_str().unwrap_or(""), self.next_user + 1);
         self.next_user += 1;
         // Negative ids, like Studio's test players: never a real account.
         let user_id = -self.next_user;
-        let player = match self.host.join(&name, user_id) {
-            Ok((_, joined)) => joined.player,
+        let joined = match self.host.join(&name, user_id) {
+            Ok((_, joined)) => joined,
             Err(e) => {
                 let err = json!({"t":"error","message":format!("could not join: {e}")});
                 return vec![Out {
@@ -233,6 +254,7 @@ impl Game {
                 }];
             }
         };
+        let player = joined.player;
         self.lobby.retain(|c| c != conn);
         self.clients.push(Client {
             conn: conn.to_owned(),
@@ -241,10 +263,34 @@ impl Game {
             binary: msg["binary"].as_bool().unwrap_or(false),
             pose: None,
             shown: None,
-            input: msg["input"].as_bool().unwrap_or(false),
+            input: !full && msg["input"].as_bool().unwrap_or(false),
             seq: 0,
+            full,
         });
         self.collect_logs();
+        let joined_msg = json!({"t":"joined","name":name}).to_string();
+        let others = self.clients.iter().filter(|c| c.conn != conn).map(|c| Out {
+            conn: c.conn.clone(),
+            frame: Frame::Text(joined_msg.clone()),
+        });
+        if full {
+            // The welcome, then the replicated world to build the client's
+            // DataModel from (`ClientHost::new`).
+            let welcome =
+                json!({"t":"welcome","name":name,"step":STEP,"wire":wire::VERSION,"db":db_hex()});
+            let mut sends = vec![
+                Out {
+                    conn: conn.to_owned(),
+                    frame: Frame::Text(welcome.to_string()),
+                },
+                Out {
+                    conn: conn.to_owned(),
+                    frame: Frame::Binary(wire::encode_joined(&joined)),
+                },
+            ];
+            sends.extend(others);
+            return sends;
+        }
         let dom = &self.host.server().runtime().world().dom;
         let you = self.view.handle(player);
         let mut out = Vec::new();
@@ -258,11 +304,7 @@ impl Game {
                 frame: Frame::Text(m.to_string()),
             })
             .collect();
-        let joined = json!({"t":"joined","name":name}).to_string();
-        sends.extend(self.clients.iter().filter(|c| c.conn != conn).map(|c| Out {
-            conn: c.conn.clone(),
-            frame: Frame::Text(joined.clone()),
-        }));
+        sends.extend(others);
         sends
     }
 
@@ -276,12 +318,14 @@ impl Game {
                 continue;
             };
             let cframe = match self.clients[index].shown {
-                Some(from) if alpha < 1.0 => from.lerp(pose.cframe, alpha),
+                Some((part, from)) if part == pose.part && alpha < 1.0 => {
+                    from.lerp(pose.cframe, alpha)
+                }
                 _ => pose.cframe,
             };
             if alpha >= 1.0 {
                 self.clients[index].pose = None;
-                self.clients[index].shown = Some(pose.cframe);
+                self.clients[index].shown = Some((pose.part, pose.cframe));
             }
             self.host.deliver(
                 index,
@@ -395,6 +439,128 @@ impl Game {
         }
     }
 
+    /// A binary message from a connection: a full client's [`ToServer`]
+    /// messages (`wire::encode_to_server`). Anything else is ignored; a
+    /// frame that doesn't decode is answered with an error and dropped.
+    pub fn binary(&mut self, conn: &str, bytes: &[u8]) -> Vec<Out> {
+        let Some(index) = self.index(conn) else {
+            return Vec::new();
+        };
+        if !self.clients[index].full {
+            return Vec::new();
+        }
+        let decoded = if bytes.len() > MAX_CLIENT_FRAME {
+            Err(format!("a frame of {} bytes is too large", bytes.len()))
+        } else {
+            wire::decode_to_server(bytes).map_err(|e| e.to_string())
+        };
+        let messages = match decoded {
+            Ok(messages) => messages,
+            Err(e) => {
+                self.logs.push(Log {
+                    level: "warn",
+                    text: format!("{}'s frame dropped: {e}", self.clients[index].name),
+                });
+                let err = json!({"t":"error","message":format!("bad frame: {e}")});
+                return vec![Out {
+                    conn: conn.to_owned(),
+                    frame: Frame::Text(err.to_string()),
+                }];
+            }
+        };
+        for msg in messages {
+            match self.vet(index, msg) {
+                // Walked to over the tick's steps, as a viewer's pose is.
+                Some(ToServer::Pose {
+                    part,
+                    cframe,
+                    linear,
+                    angular,
+                }) => {
+                    let pending = self.clients[index].pose.take();
+                    if let Some(earlier) = pending.filter(|p| p.part != part) {
+                        self.deliver_pose(index, earlier);
+                    }
+                    self.clients[index].pose = Some(Pose {
+                        part,
+                        cframe,
+                        linear,
+                        angular,
+                    });
+                }
+                Some(msg) => self.host.deliver(index, msg),
+                None => {}
+            }
+        }
+        self.collect_logs();
+        Vec::new()
+    }
+
+    fn deliver_pose(&mut self, index: usize, pose: Pose) {
+        self.clients[index].shown = Some((pose.part, pose.cframe));
+        self.host.deliver(
+            index,
+            ToServer::Pose {
+                part: pose.part,
+                cframe: pose.cframe,
+                linear: pose.linear,
+                angular: pose.angular,
+            },
+        );
+    }
+
+    /// What a full client sent, if the server takes it: a client in a
+    /// browser may send anything, so every instance it names must be one
+    /// it can see (others in remote arguments become nil, as Roblox
+    /// delivers an instance the receiver can't see), a click must be on a
+    /// ClickDetector, and a pose must be finite and within reach.
+    fn vet(&self, index: usize, msg: ToServer) -> Option<ToServer> {
+        let sees = |id: InstanceId| self.host.sees(index, id);
+        match msg {
+            ToServer::Remote(mut m) => {
+                if m.remote.is_some_and(|r| !sees(r)) {
+                    return None;
+                }
+                for arg in &mut m.args {
+                    arg.map_instances(&|id| sees(id).then_some(id));
+                }
+                Some(ToServer::Remote(m))
+            }
+            ToServer::Click { detector, event } => {
+                let dom = &self.host.server().runtime().world().dom;
+                (sees(detector) && dom.is_a(detector, "ClickDetector"))
+                    .then_some(ToServer::Click { detector, event })
+            }
+            ToServer::MoveTool { tool, parent, grip } => {
+                (sees(tool) && sees(parent)).then_some(ToServer::MoveTool { tool, parent, grip })
+            }
+            ToServer::ActivateTool(a) => sees(a.tool).then_some(ToServer::ActivateTool(a)),
+            ToServer::Prompt(p) => sees(p.prompt).then_some(ToServer::Prompt(p)),
+            ToServer::Pose {
+                part,
+                cframe,
+                linear,
+                angular,
+            } => {
+                let r = cframe.rotation;
+                let sane = cframe.position.is_finite()
+                    && cframe.position.abs().max_element() < MAX_POSE_DISTANCE
+                    && [r.x_axis, r.y_axis, r.z_axis]
+                        .iter()
+                        .all(|c| c.is_finite() && (c.length() - 1.0).abs() < 1e-2)
+                    && [linear, angular]
+                        .iter()
+                        .all(|v| v.is_finite() && v.length() < MAX_POSE_SPEED);
+                (sane && sees(part)).then_some(ToServer::Pose {
+                    part,
+                    cframe,
+                    linear,
+                    angular,
+                })
+            }
+        }
+    }
+
     fn chat(&self, conn: &str, msg: &Json) -> Vec<Out> {
         let Some(index) = self.index(conn) else {
             return Vec::new();
@@ -427,9 +593,17 @@ impl Game {
             self.host.step();
         }
         let stepped = steps > 0;
-        // Remote calls, effects and ownership aren't for a viewer, but the
-        // host keeps them until taken.
-        let _ = self.host.outgoing();
+        // Remote calls, effects and ownership go to full clients, as a
+        // Rook server sends them; they aren't for a viewer, but the host
+        // keeps them until taken.
+        let mut batches: Vec<Vec<ToClient>> = vec![Vec::new(); self.clients.len()];
+        for (index, m) in self.host.outgoing() {
+            if let Some(batch) = batches.get_mut(index)
+                && self.clients[index].full
+            {
+                batch.push(m);
+            }
+        }
         let updates = self.host.updates();
         self.collect_logs();
         if !stepped && updates.is_empty() {
@@ -438,8 +612,25 @@ impl Game {
         let dom = &self.host.server().runtime().world().dom;
         let mut out = Vec::new();
         let mut destroyed = Vec::new();
-        for (client, update) in self.clients.iter().zip(updates) {
-            let rook_engine::session::host::ToClient::Updates { updates, .. } = update else {
+        for ((client, update), mut full) in self.clients.iter().zip(updates).zip(batches) {
+            if client.full {
+                // Everything for the tick in one frame, the replicated
+                // changes last (as `server_thread` hands a client its
+                // frame): the client applies them in order.
+                if let ToClient::Updates { updates, .. } = &update
+                    && (stepped || !updates.is_empty())
+                {
+                    full.push(update);
+                }
+                if !full.is_empty() {
+                    out.push(Out {
+                        conn: client.conn.clone(),
+                        frame: Frame::Binary(wire::encode_to_client(&full)),
+                    });
+                }
+                continue;
+            }
+            let ToClient::Updates { updates, .. } = update else {
                 continue;
             };
             let mut batch = Batch::default();
@@ -494,6 +685,34 @@ impl Game {
             });
         }
     }
+}
+
+/// The reflection database's fingerprint as the handshake carries it.
+fn db_hex() -> String {
+    format!("{:016x}", wire::database_fingerprint())
+}
+
+/// A full client's join must speak this server's wire version, and if it
+/// says which reflection database it has, the same one (`Joined` checks
+/// too, but failing here says why before any binary frame).
+fn check_wire(msg: &Json) -> Result<(), String> {
+    let version = msg["wire"].as_u64();
+    if version != Some(u64::from(wire::VERSION)) {
+        return Err(format!(
+            "this server speaks wire protocol version {}, the client {}",
+            wire::VERSION,
+            version.map_or("none".to_owned(), |v| v.to_string())
+        ));
+    }
+    if let Some(db) = msg["db"].as_str()
+        && db != db_hex()
+    {
+        return Err(format!(
+            "the client's reflection database ({db}) differs from the server's ({})",
+            db_hex()
+        ));
+    }
+    Ok(())
 }
 
 fn clean_name(name: &str, n: i64) -> String {

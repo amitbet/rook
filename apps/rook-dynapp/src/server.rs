@@ -5,7 +5,8 @@
 //! - `PUT /api/place?name=<file name>`: the body is a place file; it
 //!   replaces the running world, which every viewer rejoins.
 //! - `DELETE /api/place`: back to the sample world.
-//! - WebSocket `/play`: the viewer protocol (`view.rs`, `game.rs`).
+//! - WebSocket `/play`: the viewer protocol (`view.rs`, `game.rs`), and
+//!   full Rook clients' binary session protocol (README.md#full-clients).
 
 use dynapp_wasmserver::host::{blobs, log, ws};
 use dynapp_wasmserver::{Context, Error, Request, Response, Server, TickContext, WsEvent, WsReply};
@@ -169,10 +170,13 @@ impl Server for RookServer {
                     ..Default::default()
                 }));
             }
-            "message" if event.binary.is_none() => {
-                let text = event.text.clone();
-                self.game().message(&event.conn_id, &text)
-            }
+            "message" => match &event.binary {
+                None => {
+                    let text = event.text.clone();
+                    self.game().message(&event.conn_id, &text)
+                }
+                Some(bytes) => self.game().binary(&event.conn_id, bytes),
+            },
             "close" => self.game().close(&event.conn_id),
             _ => Vec::new(),
         };

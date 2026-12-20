@@ -6,6 +6,7 @@
 pub mod host;
 pub mod server_thread;
 pub mod threads;
+pub mod wire;
 
 use rook_dom::InstanceId;
 

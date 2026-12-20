@@ -160,6 +160,13 @@ pub enum ClickKind {
 }
 
 impl ClickKind {
+    pub const ALL: [Self; 4] = [
+        Self::Click,
+        Self::RightClick,
+        Self::HoverEnter,
+        Self::HoverLeave,
+    ];
+
     pub fn event(self) -> &'static str {
         match self {
             Self::Click => "MouseClick",

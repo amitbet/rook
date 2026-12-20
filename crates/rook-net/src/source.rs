@@ -181,6 +181,7 @@ impl Source {
                 _ => {}
             }
         }
+        dedup_properties(&mut out);
         for id in adopted {
             self.adopted.remove(&id);
         }
@@ -222,6 +223,27 @@ impl Source {
                 .collect(),
         }
     }
+}
+
+/// Drop all but the last of each instance's property updates: each holds
+/// the value as the server has it now, so an earlier one says nothing the
+/// last doesn't (a part a script moves every frame, with two server steps
+/// to a network tick, would otherwise go twice). The last keeps its place
+/// after whatever came between.
+fn dedup_properties(out: &mut Vec<Update>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut keep: Vec<bool> = (out.iter().rev())
+        .map(|u| match u {
+            Update::Property { id, property, .. } => seen.insert((*id, *property)),
+            _ => true,
+        })
+        .collect();
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// A property's value as a client receives it, or `None` if it's withheld.
