@@ -16,6 +16,9 @@ pub struct Source {
     /// The properties [`Source::updates`] has described this call, kept
     /// between calls so it doesn't allocate each frame.
     described: rustc_hash::FxHashSet<(InstanceId, PropertyId)>,
+    /// Parts whose pose goes to this client again with the next updates,
+    /// whatever it sent ([`Source::resend_pose`]).
+    resend: Vec<InstanceId>,
 }
 
 impl Source {
@@ -26,6 +29,7 @@ impl Source {
             echoes: FxHashMap::default(),
             adopted: FxHashMap::default(),
             described: rustc_hash::FxHashSet::default(),
+            resend: Vec::new(),
         }
     }
 
@@ -40,6 +44,16 @@ impl Source {
     /// to it that still holds `value` isn't sent back.
     pub fn echo(&mut self, id: InstanceId, property: PropertyId, value: Value) {
         self.echoes.insert((id, property), value);
+    }
+
+    /// Send `id`'s pose (its CFrame and velocities) as the server has it
+    /// with the next updates, though the client sent that value itself: a
+    /// correction of where the client simulates it, when the server didn't
+    /// take a pose of it.
+    pub fn resend_pose(&mut self, id: InstanceId) {
+        if !self.resend.contains(&id) {
+            self.resend.push(id);
+        }
     }
 
     fn echoed(&self, id: InstanceId, property: PropertyId, value: &Value) -> bool {
@@ -200,6 +214,22 @@ impl Source {
             }
         }
         self.described = described;
+        let pose = Pose::get();
+        for id in std::mem::take(&mut self.resend) {
+            if destroyed.contains(&id) || !server.is_live(id) || !self.visible(server, id) {
+                continue;
+            }
+            for property in std::iter::once(pose.cframe).chain(pose.velocities) {
+                self.echoes.remove(&(id, property));
+                if let Some(value) = server.property(id, property) {
+                    out.push(Update::Property {
+                        id,
+                        property,
+                        value,
+                    });
+                }
+            }
+        }
         for id in adopted {
             self.adopted.remove(&id);
         }

@@ -1845,7 +1845,9 @@ fn a_characters_poses_move_it_only_as_its_humanoid_could() {
         ),
         "too high a jump"
     );
-    // Bunched-up steps of a walk pass until they outrun the time.
+    // Bunched-up steps of a walk pass until they outrun the time (since
+    // a pose that stood still).
+    assert!(take(&mut game, here, Vec3::ZERO));
     let mut at = here;
     let mut taken = 0;
     for _ in 0..20 {
@@ -1879,4 +1881,252 @@ fn a_characters_poses_move_it_only_as_its_humanoid_could() {
         here + Vec3::new(100.0 / 60.0, 0.0, 0.0),
         Vec3::new(100.0, 0.0, 0.0)
     ));
+}
+
+fn character_parts(game: &Game) -> (InstanceId, InstanceId) {
+    let w = game.host.server().runtime().world();
+    let player = game.clients[0].player;
+    let character = w.dom.ref_property(player, "Character").expect("character");
+    let root = rook_lua::character_root(&w.dom, player).expect("root");
+    let head = w
+        .dom
+        .find_first_child(character, "Head", true)
+        .expect("head");
+    (root, head)
+}
+
+/// A pose names the root of what it moves: one of another member of the
+/// client's character (its Head) would move the whole character by that
+/// member's offset, past every check of the character's moves.
+#[test]
+fn a_pose_of_a_member_other_than_the_root_is_refused() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, head) = character_parts(&game);
+    assert!(game.owns(0, head), "the client simulates its Head");
+    let before = server_position(&game, root);
+    let far = server_position(&game, head) + Vec3::X * 10_000.0;
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(head, far, Vec3::ZERO)]),
+    );
+    game.tick(STEP);
+    assert!(server_position(&game, root).distance(before) < 1.0);
+    // Nor does the engine take one.
+    game.host.deliver(0, pose_of(head, far, Vec3::ZERO));
+    assert!(server_position(&game, root).distance(before) < 1.0);
+}
+
+/// Falling speeds up only with the server's time: bunched poses can't
+/// claim a fall faster than gravity gives, and a fall's speed never
+/// widens how far the character may go across.
+#[test]
+fn falling_speeds_up_with_time_and_never_widens_a_walk() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let here = server_position(&game, root);
+    let falls: Vec<ToServer> = (1..=60)
+        .map(|i| pose_of(root, here, -Vec3::Y * (150.0 * i as f32)))
+        .collect();
+    game.binary("a", &wire::encode_to_server(&falls));
+    game.tick(STEP);
+    let fall = {
+        let w = game.host.server().runtime().world();
+        w.dom
+            .vector3_property(root, "AssemblyLinearVelocity")
+            .expect("velocity")
+    };
+    assert!(fall.y >= -300.0, "{fall}");
+    for i in 1..=10 {
+        let at = here + Vec3::X * 140.0 * i as f32;
+        game.binary(
+            "a",
+            &wire::encode_to_server(&[pose_of(root, at, -Vec3::Y * 9000.0)]),
+        );
+        game.tick(STEP);
+    }
+    let across = server_position(&game, root) - here;
+    assert!(
+        Vec3::new(across.x, 0.0, across.z).length() < 1.0,
+        "{across}"
+    );
+    // A real fall is taken all the way down.
+    let mut at = here;
+    let mut v = 0.0;
+    for _ in 0..120 {
+        v -= 196.2 * STEP as f32;
+        at.y += v * STEP as f32;
+        game.binary(
+            "a",
+            &wire::encode_to_server(&[pose_of(root, at, Vec3::Y * v)]),
+        );
+        game.tick(STEP);
+    }
+    assert!(server_position(&game, root).distance(at) < 0.01);
+}
+
+/// The client's own character root, moved `by` in its own world (an
+/// exploit, or a walk the server never heard of).
+fn shove_own_root(client: &ClientHost, by: Vec3) {
+    let mut w = client.client().runtime().world_mut();
+    let mine =
+        rook_lua::character_root(&w.dom, w.dom.local_player().expect("player")).expect("root");
+    let cf = w.dom.cframe_property(mine, "CFrame").expect("cframe");
+    let to = CFrame::from_position(cf.position + by);
+    rook_physics::assembly::move_part(&mut w.dom, mine, to).expect("moves");
+}
+
+/// A character's poses after a gap (the network stalled) may use only
+/// `PoseLimits::max_gap` of it: one as far as it walked in 10 s is
+/// refused, the client is put back where the server has it, and walks on
+/// from there.
+#[test]
+fn a_gap_in_poses_is_corrected_and_walking_goes_on() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let kept = server_position(&game, root);
+    for _ in 0..600 {
+        game.tick(STEP);
+    }
+    // 10 s at its WalkSpeed of 16.
+    shove_own_root(&client, Vec3::X * 160.0);
+    play(&mut game, "a", &mut client, Vec3::ZERO);
+    assert!(server_position(&game, root).distance(kept) < 1.0);
+    for _ in 0..3 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (mine, server) = roots(&game, 0, &client).expect("roots");
+    assert!(mine.distance(server) < 1.0, "{mine} {server}");
+    assert!(server.distance(kept) < 1.0, "{server} {kept}");
+    // Walking on from there is taken.
+    for _ in 0..30 {
+        play(&mut game, "a", &mut client, Vec3::X);
+    }
+    let (mine, server) = roots(&game, 0, &client).expect("roots");
+    assert!(server.x - kept.x > 10.0, "{server} {kept}");
+    assert!(mine.distance(server) < 2.0, "{mine} {server}");
+}
+
+/// However long a client was silent, a pose doesn't teleport its
+/// character.
+#[test]
+fn a_long_silence_buys_no_teleport() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let kept = server_position(&game, root);
+    for _ in 0..3600 {
+        game.tick(STEP);
+    }
+    let far = kept + Vec3::X * 1000.0;
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, far, Vec3::X * 16.0)]),
+    );
+    game.tick(STEP);
+    assert!(server_position(&game, root).distance(kept) < 1.0);
+    // What max_gap allows still goes.
+    let near = kept + Vec3::X * 40.0;
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, near, Vec3::X * 16.0)]),
+    );
+    game.tick(STEP);
+    assert!(server_position(&game, root).distance(near) < 0.01);
+}
+
+/// A script's teleport of a client's character starts the next walk
+/// there: the server's copy doesn't pass back through where it was.
+#[test]
+fn a_walk_after_a_teleport_starts_where_the_server_put_it() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let here = server_position(&game, root);
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, here, Vec3::ZERO)]),
+    );
+    game.tick(STEP);
+    game.host
+        .server()
+        .run_extra_script(
+            "game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame = CFrame.new(500, 10, 0)",
+        )
+        .expect("script runs");
+    let there = server_position(&game, root);
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, there + Vec3::X, Vec3::ZERO)]),
+    );
+    game.walk(0.5);
+    let halfway = server_position(&game, root);
+    assert!(halfway.distance(there + Vec3::X * 0.5) < 0.01, "{halfway}");
+    game.walk(1.0);
+    assert!(server_position(&game, root).distance(there + Vec3::X) < 0.01);
+}
+
+/// An assembly given for its member near the character is judged by that
+/// member too: one whose root is far from the character isn't given and
+/// then taken back for a pose that didn't move it.
+#[test]
+fn an_extended_assembly_is_judged_by_its_nearest_member() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+            local a = Instance.new("Part")
+            a.Name = "LongRoot"
+            a.RootPriority = 127
+            a.Position = root.Position + Vector3.new(145, 5, 0)
+            a.Parent = workspace
+            local b = Instance.new("Part")
+            b.Position = root.Position + Vector3.new(10, 5, 0)
+            b.Parent = workspace
+            local w = Instance.new("WeldConstraint")
+            w.Part0 = a
+            w.Part1 = b
+            w.Parent = a"#,
+        )
+        .expect("script runs");
+    for _ in 0..8 {
+        game.tick(STEP);
+    }
+    let long = {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        w.dom
+            .find_first_child(ws, "LongRoot", false)
+            .expect("LongRoot")
+    };
+    let player = game.clients[0].player;
+    assert_eq!(given_to(&game, long), Some(player));
+    let at = server_position(&game, long);
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(long, at, Vec3::ZERO)]),
+    );
+    assert_eq!(given_to(&game, long), Some(player));
 }
