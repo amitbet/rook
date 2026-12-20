@@ -18,7 +18,9 @@ const PLACE_BLOB: &str = "place";
 const NAME_BLOB: &str = "place-name";
 /// Close code telling viewers the world was replaced (rejoin).
 const WORLD_CHANGED: u16 = 4001;
-/// Close code for a connection a frame couldn't be sent to.
+/// Close code for a connection a frame couldn't be sent to. The agent may
+/// have closed it already (1008, its outbound queue full): clients rejoin
+/// on either.
 const SEND_FAILED: u16 = 4002;
 /// Largest place file accepted (the agent's request body limit).
 const MAX_PLACE: usize = 16 << 20;

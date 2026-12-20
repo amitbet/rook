@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Messages a client holds for the instances they name, at most.
+pub const MAX_EARLY_MESSAGES: usize = 4096;
+
 /// A client end: its DataModel and how its instances map to the server's.
 #[derive(Debug)]
 pub struct ClientHost {
@@ -26,7 +29,9 @@ pub struct ClientHost {
     pub(super) last_poses: FxHashMap<InstanceId, ToServer>,
     /// What the server last said this client owns, by the server's ids.
     pub(super) owned: rook_lua::OwnedHere,
-    /// ClickDetector hovers the frame's own mouse refresh found, to send.
+    /// What to send with the next [`ClientHost::outgoing`]: ClickDetector
+    /// hovers the frame's own mouse refresh found, and answers to invokes
+    /// that can't run here.
     pub(super) hover_out: Vec<ToServer>,
 }
 
@@ -156,6 +161,12 @@ impl ClientHost {
     }
 
     pub fn deliver(&mut self, msg: &ToClient) {
+        // A server that never sends the instances it named doesn't grow
+        // the queue for good: the oldest goes as it is.
+        if self.early_messages.len() >= MAX_EARLY_MESSAGES {
+            let oldest = self.early_messages.remove(0);
+            self.deliver_now(&oldest);
+        }
         let waits = match msg {
             ToClient::Remote(m) => !self.early_messages.is_empty() || !self.knows_all(m),
             ToClient::ActivateTool(a) => {
@@ -266,15 +277,28 @@ impl ClientHost {
                             rt.deliver_event(r, None, &args);
                         }
                     }
-                    RemoteKind::InvokeClient { call, .. } => {
-                        self.next_call += 1;
-                        self.calls.insert(self.next_call, *call);
-                        if let Some(r) = remote {
+                    RemoteKind::InvokeClient { call, .. } => match remote {
+                        Some(r) => {
+                            self.next_call += 1;
+                            self.calls.insert(self.next_call, *call);
                             self.client
                                 .runtime()
                                 .deliver_invoke(r, None, self.next_call, &args);
                         }
-                    }
+                        // Still not here after the updates that would have
+                        // brought it: the server's invoke fails rather than
+                        // waiting for good.
+                        None => self.hover_out.push(ToServer::Remote(RemoteMessage {
+                            remote: None,
+                            kind: RemoteKind::Reply {
+                                call: *call,
+                                ok: false,
+                            },
+                            args: vec![NetValue::String(
+                                b"RemoteFunction is not replicated".to_vec(),
+                            )],
+                        })),
+                    },
                     RemoteKind::Reply { call, ok } => rt.deliver_reply(*call, *ok, &args),
                     RemoteKind::FireServer | RemoteKind::InvokeServer { .. } => {}
                 }
@@ -328,17 +352,15 @@ impl ClientHost {
     pub(super) fn owned_poses(&self) -> Vec<ToServer> {
         let w = self.client.runtime().world();
         let character = (w.dom.local_player()).and_then(|p| rook_lua::character_root(&w.dom, p));
-        let mut roots: Vec<InstanceId> = (character.into_iter())
-            .chain(
-                w.owned_here
-                    .parts
-                    .iter()
-                    .filter_map(|&p| w.physics.root_of(p)),
-            )
-            .filter(|&root| w.physics.simulates(root))
+        // The character first, then the rest in a stable order.
+        let mut roots: Vec<InstanceId> = (w.owned_here.parts.iter())
+            .filter_map(|&p| w.physics.root_of(p))
+            .filter(|&root| Some(root) != character)
             .collect();
         roots.sort_unstable();
         roots.dedup();
+        roots.splice(0..0, character);
+        roots.retain(|&root| w.physics.simulates(root));
         roots
             .into_iter()
             .filter_map(|root| {

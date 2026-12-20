@@ -90,12 +90,30 @@ impl Runtime {
         for a in args {
             values.push(crate::net::from_net(lua, a).unwrap_or(mlua::Value::Nil));
         }
+        self.world_mut().incoming_invokes.insert(call);
         self.guarded(|| {
             // The thread reports its own errors; starting it fails only
             // out of memory, which Luau has reported already.
             let _ = crate::runtime::threads::spawn(lua, runner, mlua::MultiValue::from_vec(values));
             crate::runtime::threads::drain_deferred(lua);
         });
+    }
+
+    /// Stop waiting to answer invoke `call` delivered here (its caller
+    /// left): a runner still waiting for the callback ends, and a callback
+    /// already running answers nobody.
+    pub fn cancel_invoke(&self, call: u64) {
+        self.world_mut().incoming_invokes.remove(&call);
+    }
+
+    /// Whether invoke `call` delivered here is still to be answered.
+    pub fn invoke_waiting(&self, call: u64) -> bool {
+        self.world().incoming_invokes.contains(&call)
+    }
+
+    /// Invokes delivered here that answered since the last call.
+    pub fn take_finished_invokes(&self) -> Vec<u64> {
+        std::mem::take(&mut self.world_mut().finished_invokes)
     }
 
     /// Resume the thread waiting on `call` with `(ok, results)`.

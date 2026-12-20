@@ -181,11 +181,12 @@ impl Sink {
     }
 
     fn copy_tree(&mut self, node: &Node, client: &mut Dom) {
-        if let Some(c) = self.client_id(node.id) {
-            self.copy_data(node, client, c, false);
-        }
-        for child in &node.children {
-            self.copy_tree(child, client);
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if let Some(c) = self.client_id(node.id) {
+                self.copy_data(node, client, c, false);
+            }
+            stack.extend(node.children.iter().rev());
         }
     }
 
@@ -263,8 +264,32 @@ impl Sink {
         self.resolve_arrived(client, true);
     }
 
-    /// Build a detached copy of a server subtree on the client.
+    /// Build a detached copy of a server subtree on the client, without
+    /// recursion (however deep it is). Each instance takes its data once
+    /// its subtree is built, so references into it resolve.
     fn build(&mut self, node: &Node, client: &mut Dom) -> InstanceId {
+        // Each node built, and how many of its children are.
+        let mut stack: Vec<(&Node, InstanceId, usize)> = Vec::new();
+        let root = self.build_one(node, client);
+        stack.push((node, root, 0));
+        while let Some((node, cid, done)) = stack.last_mut() {
+            let (node, cid) = (*node, *cid);
+            if let Some(child) = node.children.get(*done) {
+                *done += 1;
+                let c = self.build_one(child, client);
+                // Detached parent: no one is listening yet.
+                warn_failed(client.set_parent(c, Some(cid)), client, c, "parenting");
+                stack.push((child, c, 0));
+            } else {
+                stack.pop();
+                self.copy_data(node, client, cid, false);
+            }
+        }
+        root
+    }
+
+    /// A copy of one instance, named and mapped.
+    fn build_one(&mut self, node: &Node, client: &mut Dom) -> InstanceId {
         let cid = match &node.class {
             NodeClass::Unknown(name) => client.create_unknown(name),
             NodeClass::Known(class) => client.create(*class),
@@ -276,12 +301,6 @@ impl Sink {
             "naming",
         );
         self.map(node.id, cid);
-        for child in &node.children {
-            let c = self.build(child, client);
-            // Detached parent: no one is listening yet.
-            warn_failed(client.set_parent(c, Some(cid)), client, c, "parenting");
-        }
-        self.copy_data(node, client, cid, false);
         cid
     }
 

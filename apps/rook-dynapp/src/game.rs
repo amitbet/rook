@@ -37,17 +37,20 @@ const MAX_CLIENT_FRAME: usize = 256 << 10;
 /// part (a corrupt or hostile pose must not reach physics).
 const MAX_POSE_DISTANCE: f32 = 1e6;
 const MAX_POSE_SPEED: f32 = 1e4;
-/// Parts one client's poses move at once (its character and what scripts
-/// made it the owner of), each walked to over a tick's steps.
-const MAX_WALKS: usize = 32;
+/// Parts besides its character one client's poses move at once (what
+/// scripts made it the owner of), each walked to over a tick's steps.
+const MAX_WALKS: usize = 256;
 /// How much farther than a ClickDetector's or ProximityPrompt's
 /// `MaxActivationDistance` a full client may reach: where the server has
 /// its character trails the client by the network's delay.
 const REACH_SLACK: f32 = 8.0;
 /// How much sooner than its `HoldDuration` a held prompt may trigger, for
-/// the same delay.
+/// the same delay: at most this, and at most a quarter of the duration.
 const HOLD_SLACK: f64 = 0.25;
-/// Prompts one client may hold or have triggered at once.
+/// How long a completed hold waits for its trigger, in seconds.
+const HOLD_COMPLETE_WAIT: f64 = 1.0;
+/// Prompts one client may hold or have triggered at once, and
+/// ClickDetectors it may hover at once.
 const MAX_PROMPTS: usize = 32;
 
 /// Something to send.
@@ -79,10 +82,13 @@ struct Client {
     /// The parts the client's poses move, each walked to over a tick's
     /// steps.
     walks: Vec<Walk>,
-    /// A full client's ProximityPrompts held (since when, in server time)
-    /// or triggered, so their releases are taken and a held one triggers
-    /// only once held long enough.
+    /// A full client's ProximityPrompts held, completed or triggered, so
+    /// their releases are taken and a held one triggers only once held
+    /// long enough.
     prompts: Vec<PromptHold>,
+    /// The ClickDetectors a full client's mouse is over (their hover began
+    /// here), so only those may end.
+    hovered: Vec<InstanceId>,
     /// The viewer sends input and the server walks its character (it
     /// joined with `"input": true`), rather than sending poses.
     input: bool,
@@ -107,10 +113,18 @@ struct Walk {
 #[derive(Debug, Clone, Copy)]
 struct PromptHold {
     prompt: InstanceId,
-    /// When the hold began, while it's held or once it lasted long enough.
-    held_since: Option<f64>,
-    holding: bool,
-    triggered: bool,
+    state: HoldState,
+}
+
+/// Where a client's press of a prompt is, in server time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldState {
+    /// Held since then, while the prompt stays pressable.
+    Holding(f64),
+    /// Held long enough and let go then: its trigger is due.
+    Completed(f64),
+    /// Triggered: it must be released before it triggers again.
+    Triggered,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,6 +309,7 @@ impl Game {
             binary: msg["binary"].as_bool().unwrap_or(false),
             walks: Vec::new(),
             prompts: Vec::new(),
+            hovered: Vec::new(),
             input: !full && msg["input"].as_bool().unwrap_or(false),
             seq: 0,
             full,
@@ -370,16 +385,25 @@ impl Game {
     }
 
     /// Take a client's newest pose of a part, to walk to over the next
-    /// tick's steps: one per part, however many came since the last.
+    /// tick's steps: one per part, however many came since the last. Its
+    /// character always has room; other parts take what's left, a new one
+    /// in place of one it no longer moves.
     fn take_pose(&mut self, index: usize, pose: Pose) {
+        let character = {
+            let dom = &self.host.server().runtime().world().dom;
+            rook_lua::character_root(dom, self.clients[index].player)
+        };
         let walks = &mut self.clients[index].walks;
         if let Some(walk) = walks.iter_mut().find(|w| w.part == pose.part) {
             walk.pending = Some(pose);
             return;
         }
-        if walks.len() >= MAX_WALKS {
-            // Forget a part it no longer moves, if there's one.
-            let Some(idle) = walks.iter().position(|w| w.pending.is_none()) else {
+        let others = walks.iter().filter(|w| Some(w.part) != character).count();
+        if Some(pose.part) != character && others >= MAX_WALKS {
+            let idle = walks
+                .iter()
+                .position(|w| w.pending.is_none() && Some(w.part) != character);
+            let Some(idle) = idle else {
                 return;
             };
             walks.remove(idle);
@@ -573,8 +597,16 @@ impl Game {
                         | RemoteKind::InvokeServer { .. }
                         | RemoteKind::Reply { .. }
                 );
-                if !to_server || m.remote.is_some_and(|r| !sees(r)) {
+                if !to_server {
                     return None;
+                }
+                if m.remote.is_some_and(|r| !sees(r)) {
+                    // An invoke is answered (with an error) all the same,
+                    // or its caller would wait for good.
+                    if !matches!(m.kind, RemoteKind::InvokeServer { .. }) {
+                        return None;
+                    }
+                    m.remote = None;
                 }
                 for arg in &mut m.args {
                     // References first: a raw one becomes the instance.
@@ -584,10 +616,7 @@ impl Game {
                 Some(ToServer::Remote(m))
             }
             ToServer::Click { detector, event } => {
-                let dom = &self.host.server().runtime().world().dom;
-                let ok = sees(detector)
-                    && dom.is_a(detector, "ClickDetector")
-                    && (event == "MouseHoverLeave" || self.reaches_detector(index, detector));
+                let ok = sees(detector) && self.click_allowed(index, detector, event);
                 ok.then_some(ToServer::Click { detector, event })
             }
             ToServer::MoveTool { tool, parent, grip } => {
@@ -602,12 +631,13 @@ impl Game {
                 cframe,
                 linear,
                 angular,
-            } => (sane_pose(&cframe, linear, angular) && sees(part)).then_some(ToServer::Pose {
-                part,
-                cframe,
-                linear,
-                angular,
-            }),
+            } => (sane_pose(&cframe, linear, angular) && sees(part) && self.owns(index, part))
+                .then_some(ToServer::Pose {
+                    part,
+                    cframe,
+                    linear,
+                    angular,
+                }),
         }
     }
 
@@ -642,90 +672,152 @@ impl Game {
         dom.is_a(owner, "Model") && dom.descendants(owner).into_iter().any(near)
     }
 
-    /// A prompt action from client `index`: a press must be of an enabled
-    /// prompt in Workspace its character reaches, a trigger of a held
-    /// prompt must come once it's been held its `HoldDuration`, and a
-    /// release must follow its press.
+    /// Whether client `index`'s player owns `part`'s assembly, so its pose
+    /// counts (the engine checks again as it applies it).
+    fn owns(&self, index: usize, part: InstanceId) -> bool {
+        let mut w = self.host.server().runtime().world_mut();
+        rook_lua::network_owner(&mut w, part) == Some(self.clients[index].player)
+    }
+
+    /// A ClickDetector event from client `index`: the detector must be in
+    /// Workspace, and a click or the start of a hover within its reach; a
+    /// hover ends only after it began.
+    fn click_allowed(&mut self, index: usize, detector: InstanceId, event: &str) -> bool {
+        let in_workspace = {
+            let dom = &self.host.server().runtime().world().dom;
+            let workspace = dom.find_service("Workspace");
+            dom.is_a(detector, "ClickDetector")
+                && workspace.is_some_and(|ws| dom.is_ancestor_of(ws, detector))
+        };
+        if !in_workspace {
+            return false;
+        }
+        let hovered = &mut self.clients[index].hovered;
+        if event == "MouseHoverLeave" {
+            let Some(at) = hovered.iter().position(|&d| d == detector) else {
+                return false;
+            };
+            hovered.remove(at);
+            return true;
+        }
+        if !self.reaches_detector(index, detector) {
+            return false;
+        }
+        if event == "MouseHoverEnter" {
+            let hovered = &mut self.clients[index].hovered;
+            if hovered.contains(&detector) {
+                return false;
+            }
+            if hovered.len() >= MAX_PROMPTS {
+                hovered.remove(0);
+            }
+            hovered.push(detector);
+        }
+        true
+    }
+
+    /// Whether client `index` may press `prompt` now: an enabled
+    /// ProximityPrompt in Workspace its character reaches.
+    fn pressable(&self, index: usize, prompt: InstanceId) -> bool {
+        let dom = &self.host.server().runtime().world().dom;
+        if !dom.is_live(prompt) {
+            return false;
+        }
+        let workspace = dom.find_service("Workspace");
+        let max = dom
+            .float_property(prompt, "MaxActivationDistance")
+            .unwrap_or(10.0)
+            + REACH_SLACK;
+        dom.is_a(prompt, "ProximityPrompt")
+            && dom.bool_property(prompt, "Enabled") != Some(false)
+            && workspace.is_some_and(|ws| dom.is_ancestor_of(ws, prompt))
+            && self.character_position(index).is_some_and(|from| {
+                rook_lua::prompt_position(dom, prompt).is_some_and(|at| at.distance(from) <= max)
+            })
+    }
+
+    /// How long `prompt` must be held, less the network's slack.
+    fn hold_needed(&self, prompt: InstanceId) -> f64 {
+        let dom = &self.host.server().runtime().world().dom;
+        let hold = dom.number_property(prompt, "HoldDuration").unwrap_or(0.0);
+        hold - HOLD_SLACK.min(hold / 4.0)
+    }
+
+    /// A prompt action from client `index`. A hold begins on a pressable
+    /// prompt with a `HoldDuration`, and counts only while the prompt stays
+    /// pressable (`expire_holds`); a release ends it, complete once held
+    /// long enough. A trigger needs a pressable prompt that's instant or
+    /// whose hold completed, and the trigger's release before another.
     fn prompt_allowed(&mut self, index: usize, action: rook_lua::PromptAction) -> bool {
         use rook_lua::PromptActionKind as Kind;
         let now = self.host.server().now();
         let prompt = action.prompt;
-        let held = (self.clients[index].prompts.iter()).position(|h| h.prompt == prompt);
-        let pressable = {
+        let pressable = self.pressable(index, prompt);
+        let instant = {
             let dom = &self.host.server().runtime().world().dom;
-            let workspace = dom.find_service("Workspace");
-            let max = dom
-                .float_property(prompt, "MaxActivationDistance")
-                .unwrap_or(10.0)
-                + REACH_SLACK;
-            dom.is_a(prompt, "ProximityPrompt")
-                && dom.bool_property(prompt, "Enabled") != Some(false)
-                && workspace.is_some_and(|ws| dom.is_ancestor_of(ws, prompt))
-                && self.character_position(index).is_some_and(|from| {
-                    rook_lua::prompt_position(dom, prompt)
-                        .is_some_and(|at| at.distance(from) <= max)
-                })
+            dom.number_property(prompt, "HoldDuration").unwrap_or(0.0) <= 0.0
         };
-        let hold = {
-            let dom = &self.host.server().runtime().world().dom;
-            dom.number_property(prompt, "HoldDuration").unwrap_or(0.0)
-        };
-        let held_long_enough = |h: &PromptHold| {
-            h.held_since
-                .is_some_and(|since| now - since + HOLD_SLACK >= hold)
-        };
+        let needed = self.hold_needed(prompt);
         let prompts = &mut self.clients[index].prompts;
-        let entry = match held {
-            Some(i) => i,
-            None => {
-                // Only a press starts one; a release of nothing is refused.
-                let press = matches!(action.kind, Kind::HoldBegan | Kind::Triggered);
-                if !press || !pressable || prompts.len() >= MAX_PROMPTS {
+        let at = prompts.iter().position(|h| h.prompt == prompt);
+        let state = at.map(|i| prompts[i].state);
+        let next = match (action.kind, state) {
+            (Kind::HoldBegan, None) if pressable && !instant => Some(HoldState::Holding(now)),
+            (Kind::HoldEnded, Some(HoldState::Holding(since))) => {
+                // Let go: complete if held long enough, else forgotten.
+                (now - since >= needed).then_some(HoldState::Completed(now))
+            }
+            (Kind::Triggered, None) if pressable && instant => Some(HoldState::Triggered),
+            (Kind::Triggered, Some(HoldState::Completed(_))) if pressable => {
+                Some(HoldState::Triggered)
+            }
+            (Kind::Triggered, Some(HoldState::Holding(since)))
+                if pressable && now - since >= needed =>
+            {
+                Some(HoldState::Triggered)
+            }
+            (Kind::TriggerEnded, Some(HoldState::Triggered)) => None,
+            _ => return false,
+        };
+        match (at, next) {
+            (Some(i), Some(state)) => prompts[i].state = state,
+            (Some(i), None) => {
+                prompts.remove(i);
+            }
+            (None, Some(state)) => {
+                if prompts.len() >= MAX_PROMPTS {
                     return false;
                 }
-                prompts.push(PromptHold {
-                    prompt,
-                    held_since: None,
-                    holding: false,
-                    triggered: false,
-                });
-                prompts.len() - 1
+                prompts.push(PromptHold { prompt, state });
             }
-        };
-        let h = &mut prompts[entry];
-        let ok = match action.kind {
-            Kind::HoldBegan => {
-                let ok = pressable && hold > 0.0;
-                if ok {
-                    h.held_since = Some(now);
-                    h.holding = true;
-                }
-                ok
-            }
-            // Fired as a hold completes (then `Triggered`) or is let go
-            // early, which forgets it.
-            Kind::HoldEnded => {
-                let ok = std::mem::take(&mut h.holding);
-                if !held_long_enough(h) {
-                    h.held_since = None;
-                }
-                ok
-            }
-            Kind::Triggered => {
-                let ok = pressable && (hold <= 0.0 || held_long_enough(h));
-                if ok {
-                    h.triggered = true;
-                    h.held_since = None;
-                    h.holding = false;
-                }
-                ok
-            }
-            Kind::TriggerEnded => std::mem::take(&mut h.triggered),
-        };
-        if !h.holding && !h.triggered && h.held_since.is_none() {
-            prompts.remove(entry);
+            (None, None) => {}
         }
-        ok
+        true
+    }
+
+    /// Forget holds of prompts no longer pressable (time while one isn't
+    /// doesn't count), completed holds whose trigger didn't come, and
+    /// anything of a prompt destroyed.
+    fn expire_holds(&mut self) {
+        let now = self.host.server().now();
+        for index in 0..self.clients.len() {
+            let prompts = std::mem::take(&mut self.clients[index].prompts);
+            let kept = (prompts.into_iter())
+                .filter(|h| match h.state {
+                    HoldState::Holding(_) => self.pressable(index, h.prompt),
+                    HoldState::Completed(at) => {
+                        now - at <= HOLD_COMPLETE_WAIT && self.pressable(index, h.prompt)
+                    }
+                    HoldState::Triggered => {
+                        self.host.server().runtime().world().dom.is_live(h.prompt)
+                    }
+                })
+                .collect();
+            self.clients[index].prompts = kept;
+            let hovered = std::mem::take(&mut self.clients[index].hovered);
+            let dom = &self.host.server().runtime().world().dom;
+            self.clients[index].hovered = hovered.into_iter().filter(|&d| dom.is_live(d)).collect();
+        }
     }
 
     fn chat(&self, conn: &str, msg: &Json) -> Vec<Out> {
@@ -760,6 +852,9 @@ impl Game {
             self.host.step();
         }
         let stepped = steps > 0;
+        if stepped {
+            self.expire_holds();
+        }
         // Remote calls, effects and ownership go to full clients, as a
         // Rook server sends them; they aren't for a viewer, but the host
         // keeps them until taken.

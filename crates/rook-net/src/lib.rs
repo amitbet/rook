@@ -32,6 +32,17 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
+/// A tree goes without recursion, however deep it is: a node's
+/// descendants are taken apart one level at a time.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeClass {
     Known(ClassId),

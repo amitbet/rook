@@ -599,10 +599,18 @@ fn a_full_client_cannot_name_what_it_cannot_see() {
         linear: Vec3::ZERO,
         angular: Vec3::ZERO,
     };
+    for _ in 0..10 {
+        game.tick(STEP);
+    }
+    let root = {
+        let dom = &game.host.server().runtime().world().dom;
+        rook_lua::character_root(dom, game.clients[0].player).expect("character")
+    };
     assert_eq!(game.vet(0, pose(hidden, 0.0)), None);
-    assert_eq!(game.vet(0, pose(ws, f32::NAN)), None);
-    assert_eq!(game.vet(0, pose(ws, 1e9)), None);
-    assert!(game.vet(0, pose(ws, 5.0)).is_some());
+    assert_eq!(game.vet(0, pose(root, f32::NAN)), None);
+    assert_eq!(game.vet(0, pose(root, 1e9)), None);
+    assert_eq!(game.vet(0, pose(ws, 5.0)), None, "not its own");
+    assert!(game.vet(0, pose(root, 5.0)).is_some());
 }
 
 // --- Review regressions -----------------------------------------------------
@@ -715,26 +723,63 @@ fn poses_are_rigid_and_only_from_who_simulates() {
 }
 
 #[test]
-fn a_full_client_walks_every_assembly_it_moves() {
+fn a_full_client_walks_every_assembly_it_owns_and_always_its_character() {
     let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(
+            r#"for i = 1, 300 do
+                local p = Instance.new("Part", workspace)
+                p.Name = "Owned" .. i
+                p.Position = Vector3.new(i * 10, 50, 300)
+            end"#,
+        )
+        .expect("script runs");
     let _client = join_full(&mut game, "a", "A");
-    let parts: Vec<InstanceId> = {
+    for _ in 0..10 {
+        game.tick(STEP);
+    }
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local p = game:GetService("Players"):GetPlayers()[1]
+            for i = 1, 300 do workspace["Owned" .. i]:SetNetworkOwner(p) end"#,
+        )
+        .expect("script runs");
+    let (owned, root, stack) = {
         let w = game.host.server().runtime().world();
         let ws = w.dom.find_service("Workspace").expect("workspace");
+        let owned: Vec<_> = (1..=300)
+            .map(|i| {
+                w.dom
+                    .find_first_child(ws, &format!("Owned{i}"), false)
+                    .expect("part")
+            })
+            .collect();
+        let root = rook_lua::character_root(&w.dom, game.clients[0].player).expect("character");
         let stack = w.dom.find_first_child(ws, "Stack", false).expect("stack");
-        w.dom.children(stack)[..2].to_vec()
+        (owned, root, w.dom.children(stack)[0])
     };
-    let poses: Vec<_> = (parts.iter().enumerate())
-        .map(|(i, &part)| ToServer::Pose {
-            part,
-            cframe: CFrame::from_position(Vec3::new(i as f32 * 10.0, 20.0, 0.0)),
-            linear: Vec3::ZERO,
-            angular: Vec3::ZERO,
-        })
-        .collect();
+    let pose = |part, y: f32| ToServer::Pose {
+        part,
+        cframe: CFrame::from_position(Vec3::new(0.0, y, 0.0)),
+        linear: Vec3::ZERO,
+        angular: Vec3::ZERO,
+    };
+    // A part it doesn't own takes no room; the character comes last,
+    // after more parts than there's room for, and still walks.
+    let mut poses = vec![pose(stack, 20.0)];
+    poses.extend(owned.iter().map(|&p| pose(p, 60.0)));
+    poses.push(pose(root, 10.0));
     assert!(game.binary("a", &wire::encode_to_server(&poses)).is_empty());
-    let walked: Vec<_> = game.clients[0].walks.iter().map(|w| w.part).collect();
-    assert_eq!(walked, parts, "one walk per part");
+    let walks = &game.clients[0].walks;
+    assert!(walks.iter().any(|w| w.part == root), "the character walks");
+    assert!(!walks.iter().any(|w| w.part == stack), "not its own");
+    assert_eq!(walks.len(), MAX_WALKS + 1);
+    assert_eq!(
+        walks.iter().map(|w| w.part).take(2).collect::<Vec<_>>(),
+        owned[..2]
+    );
     game.tick(STEP);
     assert!(game.clients[0].walks.iter().all(|w| w.pending.is_none()));
 }
@@ -1155,4 +1200,424 @@ fn a_reply_counts_only_from_who_was_invoked() {
     let logs = server_logs(&game);
     assert!(logs.iter().any(|l| l == "result right"), "{logs:?}");
     assert!(!logs.iter().any(|l| l.contains("wrong")), "{logs:?}");
+}
+
+// --- Second review ----------------------------------------------------------
+
+#[test]
+fn invokes_abandoned_by_a_leaving_client_never_run() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(r#"Instance.new("RemoteFunction", workspace)"#)
+        .expect("script runs");
+    let remote = {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        w.dom
+            .find_first_child_of_class(ws, "RemoteFunction")
+            .expect("remote")
+    };
+    for _ in 0..2 {
+        let _client = join_full(&mut game, "a", "A");
+        let m = ToServer::Remote(rook_lua::RemoteMessage {
+            remote: Some(remote),
+            kind: RemoteKind::InvokeServer { call: 1 },
+            args: vec![],
+        });
+        game.binary("a", &wire::encode_to_server(&vec![m; 300]));
+        assert_eq!(
+            game.host.pending_invokes(0),
+            rook_engine::session::host::MAX_PENDING_INVOKES
+        );
+        game.close("a");
+        game.tick(STEP);
+    }
+    game.host
+        .server()
+        .run_extra_script(
+            r#"workspace.RemoteFunction.OnServerInvoke = function() print("abandoned call ran") end"#,
+        )
+        .expect("script runs");
+    for _ in 0..5 {
+        game.tick(STEP);
+    }
+    let logs = server_logs(&game);
+    assert!(!logs.iter().any(|l| l.contains("abandoned")), "{logs:?}");
+}
+
+#[test]
+fn many_answered_invokes_are_not_counted_as_waiting() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(
+            r#"Instance.new("RemoteFunction", workspace).OnServerInvoke = function() return true end"#,
+        )
+        .expect("script runs");
+    let _client = join_full(&mut game, "a", "A");
+    let remote = {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        w.dom
+            .find_first_child_of_class(ws, "RemoteFunction")
+            .expect("remote")
+    };
+    let msgs: Vec<_> = (1..=300)
+        .map(|call| {
+            ToServer::Remote(rook_lua::RemoteMessage {
+                remote: Some(remote),
+                kind: RemoteKind::InvokeServer { call },
+                args: vec![],
+            })
+        })
+        .collect();
+    game.binary("a", &wire::encode_to_server(&msgs));
+    let replies: Vec<_> = (remotes(&game.tick(STEP), "a").into_iter())
+        .filter_map(|r| match r.kind {
+            RemoteKind::Reply { call, ok } => Some((call, ok)),
+            _ => None,
+        })
+        .collect();
+    let want: Vec<_> = (1..=300).map(|call| (call, true)).collect();
+    assert_eq!(replies, want, "all answered, in order");
+}
+
+#[test]
+fn what_waited_for_a_join_is_checked_when_it_goes() {
+    let mut game = Game::new(None).expect("sample loads");
+    let _a = join_full(&mut game, "a", "A");
+    game.tick(STEP);
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local r = Instance.new("RemoteFunction", workspace)
+            local p = game:GetService("Players"):GetPlayers()[1]
+            task.spawn(function() print("done", pcall(function() return r:InvokeClient(p, "secret") end)) end)"#,
+        )
+        .expect("script runs");
+    let _b = join_full(&mut game, "b", "B");
+    game.host
+        .server()
+        .run_extra_script(r#"workspace.RemoteFunction.Parent = game:GetService("ServerStorage")"#)
+        .expect("script runs");
+    let out = game.tick(STEP);
+    assert!(remotes(&out, "a").is_empty(), "the remote is private now");
+    game.tick(STEP);
+    let logs = server_logs(&game);
+    assert!(
+        logs.iter().any(|l| l.starts_with("done false")),
+        "the invoke failed: {logs:?}"
+    );
+}
+
+#[test]
+fn a_broadcast_with_nobody_to_hear_it_is_dropped() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local r = Instance.new("RemoteEvent", workspace)
+            game:GetService("Players").PlayerRemoving:Connect(function(p) r:FireAllClients("left", p.Name) end)"#,
+        )
+        .expect("script runs");
+    let _a = join_full(&mut game, "a", "A");
+    game.tick(STEP);
+    game.close("a");
+    let _b = join_full(&mut game, "b", "B");
+    assert!(remotes(&game.tick(STEP), "b").is_empty());
+}
+
+#[test]
+fn an_invoke_of_a_destroyed_remote_is_answered() {
+    let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(r#"Instance.new("RemoteFunction", workspace)"#)
+        .expect("script runs");
+    let mut client = join_full(&mut game, "a", "A");
+    client
+        .client()
+        .run_extra_script(
+            r#"task.spawn(function() print("done", pcall(function() workspace.RemoteFunction:InvokeServer() end)) end)"#,
+        )
+        .expect("script runs");
+    let msgs = client.outgoing();
+    game.host
+        .server()
+        .run_extra_script("workspace.RemoteFunction:Destroy()")
+        .expect("script runs");
+    for _ in 0..4 {
+        game.tick(STEP);
+    }
+    assert!(game.binary("a", &wire::encode_to_server(&msgs)).is_empty());
+    for _ in 0..2 {
+        let out = game.tick(STEP);
+        deliver(&mut client, &out, "a");
+        client.step();
+    }
+    let logs = client_logs(&client);
+    assert!(logs.iter().any(|l| l.starts_with("done false")), "{logs:?}");
+}
+
+#[test]
+fn an_invoke_of_a_client_on_a_remote_it_never_gets_fails() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    let (hidden, player) = {
+        let w = game.host.server().runtime().world();
+        (
+            w.dom.find_service("ServerStorage").expect("storage"),
+            game.clients[0].player,
+        )
+    };
+    client.deliver(&ToClient::Remote(rook_lua::RemoteMessage {
+        remote: Some(hidden),
+        kind: RemoteKind::InvokeClient { player, call: 7 },
+        args: vec![],
+    }));
+    assert!(
+        client
+            .outgoing()
+            .iter()
+            .all(|m| !matches!(m, ToServer::Remote(_)))
+    );
+    client.deliver(&ToClient::Updates {
+        time: 0.0,
+        updates: vec![],
+    });
+    let replies: Vec<_> = (client.outgoing().into_iter())
+        .filter_map(|m| match m {
+            ToServer::Remote(rook_lua::RemoteMessage {
+                kind: RemoteKind::Reply { call, ok },
+                ..
+            }) => Some((call, ok)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, [(7, false)]);
+}
+
+#[test]
+fn a_client_holds_only_so_many_messages_for_what_it_lacks() {
+    use rook_engine::session::host::MAX_EARLY_MESSAGES;
+    let mut game = Game::new(None).expect("sample loads");
+    game.host
+        .server()
+        .run_extra_script(r#"Instance.new("RemoteEvent", workspace)"#)
+        .expect("script runs");
+    let mut client = join_full(&mut game, "a", "A");
+    client
+        .client()
+        .run_extra_script(
+            r#"local n = 0 workspace.RemoteEvent.OnClientEvent:Connect(function() n += 1 if n == 10 then print("ten heard") end end)"#,
+        )
+        .expect("script runs");
+    let (remote, hidden) = {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        (
+            w.dom
+                .find_first_child_of_class(ws, "RemoteEvent")
+                .expect("remote"),
+            w.dom.find_service("ServerStorage").expect("storage"),
+        )
+    };
+    for i in 0..MAX_EARLY_MESSAGES + 10 {
+        client.deliver(&ToClient::Remote(rook_lua::RemoteMessage {
+            remote: Some(remote),
+            kind: RemoteKind::FireAllClients,
+            args: if i == 0 {
+                vec![NetValue::Instance(hidden)]
+            } else {
+                vec![]
+            },
+        }));
+    }
+    // The oldest went as they were, in order, once the queue was full.
+    assert!(client_logs(&client).iter().any(|l| l == "ten heard"));
+}
+
+#[test]
+fn prompt_holds_count_only_while_pressable_and_trigger_once() {
+    use rook_lua::{PromptAction, PromptActionKind as Kind};
+    let mut game = Game::new(None).expect("sample loads");
+    let _client = join_full(&mut game, "a", "A");
+    for _ in 0..30 {
+        game.tick(STEP);
+    }
+    let at = game.character_position(0).expect("a character");
+    let script = format!(
+        r#"
+        for _, spec in {{ {{"Short", 0.2}}, {{"Long", 1}}, {{"Instant", 0}} }} do
+            local p = Instance.new("Part", workspace)
+            p.Name = spec[1]
+            p.Anchored = true
+            p.Position = Vector3.new({x}, {y}, {z})
+            local prompt = Instance.new("ProximityPrompt", p)
+            prompt.HoldDuration = spec[2]
+            prompt.Triggered:Connect(function() print(spec[1] .. " fired") end)
+        end
+        "#,
+        x = at.x,
+        y = at.y,
+        z = at.z
+    );
+    game.host
+        .server()
+        .run_extra_script(&script)
+        .expect("script runs");
+    game.tick(STEP);
+    let prompt = |game: &Game, name: &str| {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        let p = w.dom.find_first_child(ws, name, false).expect(name);
+        w.dom
+            .find_first_child_of_class(p, "ProximityPrompt")
+            .expect("prompt")
+    };
+    let act = |game: &mut Game, prompt, kind| {
+        let Some(m) = game.vet(0, ToServer::Prompt(PromptAction { prompt, kind })) else {
+            return false;
+        };
+        game.host.deliver(0, m);
+        true
+    };
+    // A short hold all at once doesn't trigger: no fixed slack covers it.
+    let short = prompt(&game, "Short");
+    assert!(act(&mut game, short, Kind::HoldBegan));
+    assert!(act(&mut game, short, Kind::HoldEnded));
+    assert!(!act(&mut game, short, Kind::Triggered));
+
+    // Time while the prompt is disabled doesn't count.
+    let long = prompt(&game, "Long");
+    assert!(act(&mut game, long, Kind::HoldBegan));
+    game.host
+        .server()
+        .run_extra_script("workspace.Long.ProximityPrompt.Enabled = false")
+        .expect("script runs");
+    for _ in 0..70 {
+        game.tick(STEP);
+    }
+    game.host
+        .server()
+        .run_extra_script("workspace.Long.ProximityPrompt.Enabled = true")
+        .expect("script runs");
+    assert!(
+        !act(&mut game, long, Kind::HoldEnded),
+        "the hold was dropped"
+    );
+    assert!(!act(&mut game, long, Kind::Triggered));
+
+    // A completed hold waits for its trigger only so long.
+    assert!(act(&mut game, long, Kind::HoldBegan));
+    for _ in 0..60 {
+        game.tick(STEP);
+    }
+    assert!(act(&mut game, long, Kind::HoldEnded));
+    for _ in 0..90 {
+        game.tick(STEP);
+    }
+    assert!(!act(&mut game, long, Kind::Triggered), "expired");
+    assert!(game.clients[0].prompts.is_empty());
+
+    // An instant prompt triggers once until released.
+    let instant = prompt(&game, "Instant");
+    assert!(act(&mut game, instant, Kind::Triggered));
+    assert!(!act(&mut game, instant, Kind::Triggered));
+    assert!(act(&mut game, instant, Kind::TriggerEnded));
+    assert!(act(&mut game, instant, Kind::Triggered));
+    game.tick(STEP);
+    let fired: Vec<_> = (server_logs(&game).into_iter())
+        .filter(|l| l.contains("fired"))
+        .collect();
+    assert_eq!(fired, ["Instant fired", "Instant fired"]);
+}
+
+#[test]
+fn only_clicks_in_workspace_count_and_hovers_end_after_they_begin() {
+    let mut game = Game::new(None).expect("sample loads");
+    let _client = join_full(&mut game, "a", "A");
+    for _ in 0..30 {
+        game.tick(STEP);
+    }
+    let at = game.character_position(0).expect("a character");
+    let script = format!(
+        r#"
+        for _, parent in {{ game:GetService("ReplicatedStorage"), workspace }} do
+            local p = Instance.new("Part", parent)
+            p.Name = "Button"
+            p.Anchored = true
+            p.Position = Vector3.new({x}, {y}, {z})
+            local c = Instance.new("ClickDetector", p)
+            c.MouseClick:Connect(function() print(parent.Name .. " clicked") end)
+        end
+        "#,
+        x = at.x,
+        y = at.y,
+        z = at.z
+    );
+    game.host
+        .server()
+        .run_extra_script(&script)
+        .expect("script runs");
+    game.tick(STEP);
+    let detector = |game: &Game, service: &str| {
+        let w = game.host.server().runtime().world();
+        let s = w.dom.find_service(service).expect(service);
+        let p = w.dom.find_first_child(s, "Button", false).expect("button");
+        w.dom
+            .find_first_child_of_class(p, "ClickDetector")
+            .expect("detector")
+    };
+    let click = |detector, event| ToServer::Click { detector, event };
+    let stored = detector(&game, "ReplicatedStorage");
+    assert!(game.host.sees(0, stored));
+    assert_eq!(game.vet(0, click(stored, "MouseClick")), None);
+    let button = detector(&game, "Workspace");
+    assert!(game.vet(0, click(button, "MouseClick")).is_some());
+    assert_eq!(game.vet(0, click(button, "MouseHoverLeave")), None);
+    assert!(game.vet(0, click(button, "MouseHoverEnter")).is_some());
+    assert_eq!(game.vet(0, click(button, "MouseHoverEnter")), None);
+    assert!(game.vet(0, click(button, "MouseHoverLeave")).is_some());
+    assert_eq!(game.vet(0, click(button, "MouseHoverLeave")), None);
+}
+
+#[test]
+fn a_deep_tree_crosses_the_wire_on_a_small_stack() {
+    let mut game = Game::new(None).expect("sample loads");
+    {
+        let mut w = game.host.server().runtime().world_mut();
+        let mut parent = w.dom.find_service("Workspace").expect("workspace");
+        for _ in 0..5000 {
+            let f = w.dom.create_by_name("Folder").expect("folder");
+            w.dom.set_parent(f, Some(parent)).expect("parent");
+            parent = f;
+        }
+    }
+    game.open("a");
+    let join = json!({"t":"join","name":"A","client":"rook","wire":wire::VERSION,"db":db_hex()});
+    let out = game.message("a", &join.to_string());
+    let frame = to_client(&out, "a").pop().expect("Joined");
+    // A browser gives WebAssembly about 1 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let joined = wire::decode_joined(&frame).expect("decodes");
+            let again = wire::encode_joined(&joined);
+            assert_eq!(again, frame);
+            let client = ClientHost::new(&joined, &options(), &[]).expect("client starts");
+            drop(joined);
+            let w = client.client().runtime().world();
+            let ws = w.dom.find_service("Workspace").expect("workspace");
+            let mut depth = 0;
+            let mut at = ws;
+            while let Some(f) = w.dom.find_first_child_of_class(at, "Folder") {
+                (depth, at) = (depth + 1, f);
+            }
+            assert_eq!(depth, 5000);
+        })
+        .expect("thread")
+        .join()
+        .expect("no overflow");
 }

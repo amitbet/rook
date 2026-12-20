@@ -151,11 +151,15 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             |lua, (call, ok, rest): (u64, bool, mlua::Variadic<LuaValue>)| {
                 let args = rest.iter().map(|v| to_net(v, 0)).collect();
                 with_world(lua, |w| {
-                    w.outbox.push(RemoteMessage {
-                        remote: None,
-                        kind: RemoteKind::Reply { call, ok },
-                        args,
-                    });
+                    // A cancelled invoke's caller is gone: nobody to answer.
+                    if w.incoming_invokes.remove(&call) {
+                        w.finished_invokes.push(call);
+                        w.outbox.push(RemoteMessage {
+                            remote: None,
+                            kind: RemoteKind::Reply { call, ok },
+                            args,
+                        });
+                    }
                 });
                 Ok(())
             },
@@ -182,16 +186,46 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         .set_name("=[rook] wait_for_callback")
         .call(std.clone())?;
     std.set("wait_for_callback", wait_for_callback)?;
-    // Runs an incoming invoke on the receiving side: waits for the callback,
-    // calls it, and sends back the results or the error.
+    // `std.invoke_state(call, remote)`: 0 when the invoke was cancelled
+    // (its caller left), 1 when the remote was destroyed, else 2.
+    std.set(
+        "invoke_state",
+        lua.create_function(|lua, (call, remote): (u64, mlua::AnyUserData)| {
+            let id = remote.borrow::<crate::api::instance::LuaInstance>()?.0;
+            Ok(with_world(lua, |w| {
+                if !w.incoming_invokes.contains(&call) {
+                    0
+                } else if !w.dom.is_live(id) {
+                    1
+                } else {
+                    2
+                }
+            }))
+        })?,
+    )?;
+    // Runs an incoming invoke on the receiving side: waits for the callback
+    // (while its caller still waits and the remote exists), calls it, and
+    // sends back the results or the error.
     let runner: mlua::Function = lua
         .load(
             r#"
             local std = ...
-            local wait_for_callback, reply, pcall, pack, unpack =
-                std.wait_for_callback, std.reply, std.pcall, std.table.pack, std.table.unpack
+            local get_callback, wait, invoke_state, reply, pcall, pack, unpack =
+                std.get_callback, std.task.wait, std.invoke_state, std.reply, std.pcall,
+                std.table.pack, std.table.unpack
             return function(remote, name, call, ...)
-                local callback = wait_for_callback(remote, name)
+                local callback = get_callback(remote, name)
+                while not callback do
+                    wait()
+                    local state = invoke_state(call, remote)
+                    if state == 0 then
+                        return
+                    elseif state == 1 then
+                        reply(call, false, "RemoteFunction was destroyed")
+                        return
+                    end
+                    callback = get_callback(remote, name)
+                end
                 local results = pack(pcall(callback, ...))
                 reply(call, unpack(results, 1, results.n))
             end

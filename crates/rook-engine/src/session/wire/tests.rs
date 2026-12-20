@@ -854,3 +854,85 @@ fn large_frames_split_and_join() {
     assert!(joiner.push(&small).is_err());
     assert!(joiner.push(&small).is_ok(), "starts over");
 }
+
+#[test]
+fn the_reassembler_holds_every_message_to_its_limits() {
+    // A whole frame over the limit fails too.
+    let mut joiner = Reassembler::new(4);
+    assert!(joiner.push(b"12345678").is_err());
+    assert!(joiner.push(b"1234").is_ok());
+    // An empty piece, or one bigger than `split` makes, fails and drops
+    // what was being joined.
+    let mut joiner = Reassembler::new(4 << 20);
+    assert!(
+        joiner
+            .push(&[VERSION, KIND_PIECE, 0, 1, 2])
+            .expect("piece")
+            .is_none()
+    );
+    assert!(joiner.push(&[VERSION, KIND_PIECE, 0]).is_err());
+    assert!(
+        joiner
+            .push(&[VERSION, KIND_PIECE, 1, 3, 4])
+            .expect("alone")
+            .as_deref()
+            == Some(&[3, 4][..]),
+        "the frame before was dropped"
+    );
+    let mut oversized = vec![VERSION, KIND_PIECE, 1];
+    oversized.resize(MAX_PIECE + 1, 0);
+    assert!(joiner.push(&oversized).is_err());
+    // A frame over the limit, piece by piece.
+    let mut joiner = Reassembler::new(4);
+    assert!(
+        joiner
+            .push(&[VERSION, KIND_PIECE, 0, 1, 2])
+            .expect("piece")
+            .is_none()
+    );
+    assert!(joiner.push(&[VERSION, KIND_PIECE, 1, 3, 4, 5]).is_err());
+    // `reset` forgets a frame half joined.
+    assert!(
+        joiner
+            .push(&[VERSION, KIND_PIECE, 0, 1, 2])
+            .expect("piece")
+            .is_none()
+    );
+    joiner.reset();
+    assert_eq!(
+        joiner
+            .push(&[VERSION, KIND_PIECE, 1, 3])
+            .expect("alone")
+            .as_deref(),
+        Some(&[3][..])
+    );
+}
+
+#[test]
+fn a_large_frames_budget_saturates() {
+    assert_eq!(budget(0), BUDGET_BASE);
+    assert_eq!(budget(usize::MAX / 2), usize::MAX);
+    assert_eq!(budget(usize::MAX - 1), usize::MAX);
+}
+
+#[test]
+fn a_remote_value_naming_an_unknown_enum_item_is_refused() {
+    let item = |value| {
+        let m = ToServer::Remote(RemoteMessage {
+            remote: None,
+            kind: RemoteKind::FireServer,
+            args: vec![NetValue::Data(Value::EnumItem {
+                enum_type: "Material".into(),
+                value,
+            })],
+        });
+        decode_to_server(&encode_to_server(&[m]))
+    };
+    let plastic = rook_reflection::database()
+        .enum_by_name("Material")
+        .and_then(|e| e.items.iter().find(|(n, _)| *n == "Plastic"))
+        .map(|&(_, v)| v)
+        .expect("Plastic");
+    assert!(item(plastic).is_ok());
+    assert_eq!(item(123_456).err(), Some(WireError::Invalid("enum item")));
+}

@@ -781,3 +781,100 @@ fn a_client_keeps_only_so_many_invokes_waiting() {
         .collect();
     assert_eq!(refused, [over]);
 }
+
+/// The calls of the invokes `outgoing` answers with an error.
+fn refusals(host: &mut ServerHost) -> Vec<u64> {
+    (host.outgoing().into_iter())
+        .filter_map(|(_, m)| match m {
+            ToClient::Remote(RemoteMessage {
+                kind: RemoteKind::Reply { call, ok: false },
+                ..
+            }) => Some(call),
+            _ => None,
+        })
+        .collect()
+}
+
+fn invoke(remote: Option<InstanceId>, call: u64) -> ToServer {
+    ToServer::Remote(RemoteMessage {
+        remote,
+        kind: RemoteKind::InvokeServer { call },
+        args: Vec::new(),
+    })
+}
+
+/// A flood of invokes of something that can't answer is answered only up
+/// to a bound each time the server sends.
+#[test]
+fn a_flood_of_refused_invokes_is_answered_only_so_far() {
+    use crate::session::host::MAX_PENDING_INVOKES;
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    let event = add_under(&server, rs, "RemoteEvent", "NotAFunction", "");
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("Player1", 1).unwrap();
+    host.outgoing();
+    for call in 1..=MAX_PENDING_INVOKES as u64 + 10 {
+        host.deliver(0, invoke(Some(event), call));
+    }
+    assert_eq!(refusals(&mut host).len(), MAX_PENDING_INVOKES);
+    // The bound is per batch sent: the next ones are answered again.
+    host.deliver(0, invoke(Some(event), 1000));
+    assert_eq!(refusals(&mut host), [1000]);
+}
+
+/// All clients together keep only so many invokes waiting.
+#[test]
+fn the_server_keeps_only_so_many_invokes_waiting_in_all() {
+    use crate::session::host::{MAX_PENDING_INVOKES, MAX_WAITING_INVOKES};
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    let function = add_under(&server, rs, "RemoteFunction", "Slow", "");
+    server.start();
+    let mut host = ServerHost::new(server);
+    let clients = MAX_WAITING_INVOKES / MAX_PENDING_INVOKES + 1;
+    for i in 0..clients {
+        host.join(&format!("Player{i}"), i as i64 + 1).unwrap();
+    }
+    host.outgoing();
+    for i in 0..clients {
+        for call in 1..=MAX_PENDING_INVOKES as u64 {
+            host.deliver(i, invoke(Some(function), call));
+        }
+    }
+    let waiting: usize = (0..clients).map(|i| host.pending_invokes(i)).sum();
+    assert_eq!(waiting, MAX_WAITING_INVOKES);
+    assert_eq!(refusals(&mut host).len(), MAX_PENDING_INVOKES);
+}
+
+/// A RemoteFunction destroyed while an invoke waits for its callback
+/// answers it with an error; one destroyed and freed before the invoke
+/// arrives is refused without reading the freed instance.
+#[test]
+fn invokes_of_destroyed_remote_functions_fail() {
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    let waiting = add_under(&server, rs, "RemoteFunction", "Waiting", "");
+    let freed = add_under(&server, rs, "RemoteFunction", "Freed", "");
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("Player1", 1).unwrap();
+    host.outgoing();
+    host.deliver(0, invoke(Some(waiting), 1));
+    host.step();
+    assert!(refusals(&mut host).is_empty(), "waits for its callback");
+    host.server().runtime().destroy(waiting);
+    host.server().runtime().destroy(freed);
+    for _ in 0..5 {
+        host.step();
+        host.updates();
+    }
+    assert!(!host.server().runtime().world().dom.is_live(freed));
+    host.deliver(0, invoke(Some(freed), 2));
+    host.step();
+    let mut failed = refusals(&mut host);
+    failed.sort_unstable();
+    assert_eq!(failed, [1, 2]);
+    assert_eq!(host.pending_invokes(0), 0);
+}

@@ -44,8 +44,9 @@
 //! nested counts that claim the same bytes again run out of it. Instance
 //! trees decode without recursion; remote-call tables nest at most
 //! [`MAX_NET_DEPTH`] deep, as deep as a script's copy of a table goes, so
-//! whatever encodes also decodes. Class, property and enum ids, and enum
-//! items, must be the database's.
+//! whatever encodes also decodes. Class, property and enum ids must be the
+//! database's, and so must the enum items of remote-call values (property
+//! values may carry a place's unknown enums as they are).
 //!
 //! Terrain voxels (in server-to-client frames only) are exempt from the
 //! budget: a chunk of one material takes a few bytes and decodes to 32768
@@ -56,7 +57,9 @@
 //! A WebSocket message may be capped below a frame's size (the DynApp
 //! agent's at 1 MiB). [`split`] cuts a frame into pieces of at most
 //! [`MAX_PIECE`] bytes, each `[VERSION, 4, last]` and a slice, and a
-//! [`Reassembler`] joins them.
+//! [`Reassembler`] joins them. Pieces carry no sequence numbers: the
+//! transport must deliver them in order with nothing between them, as
+//! one WebSocket does.
 
 use std::sync::OnceLock;
 
@@ -281,6 +284,11 @@ pub fn split(frame: Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 /// Joins the pieces [`split`] made back into frames, up to a limit.
+///
+/// Pieces carry no sequence numbers: they must arrive in order, with
+/// nothing between them, as they do over one WebSocket (ordered and
+/// reliable). Anything else is an error, which drops the frame being
+/// joined.
 #[derive(Debug)]
 pub struct Reassembler {
     buf: Vec<u8>,
@@ -296,27 +304,35 @@ impl Reassembler {
         }
     }
 
+    /// Forget a frame half joined (a new connection starts clean).
+    pub fn reset(&mut self) {
+        self.buf = Vec::new();
+    }
+
     /// The frame `message` completes, if it does: a whole frame is itself,
-    /// a piece waits for the last of its frame. A piece out of place, or a
-    /// frame over the limit, fails and starts over.
+    /// a piece waits for the last of its frame. An empty or oversized
+    /// piece, a whole frame between pieces, or a frame over the limit
+    /// fails, and drops the frame being joined.
     pub fn push<'a>(&'a mut self, message: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
-        let (piece, last, body) = match message {
-            [VERSION, KIND_PIECE, last @ (0 | 1), body @ ..] => (true, *last == 1, body),
-            [VERSION, KIND_PIECE, ..] => {
-                self.buf.clear();
-                return Err(WireError::Invalid("piece"));
-            }
-            _ => (false, true, message),
+        let result = self.join(message);
+        if result.is_err() {
+            self.reset();
+        }
+        result
+    }
+
+    fn join<'a>(&mut self, message: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        let (last, body) = match message {
+            [VERSION, KIND_PIECE, last @ (0 | 1), body @ ..] => (*last == 1, body),
+            [VERSION, KIND_PIECE, ..] => return Err(WireError::Invalid("piece")),
+            _ if !self.buf.is_empty() => return Err(WireError::Invalid("frame between pieces")),
+            _ if message.len() > self.limit => return Err(WireError::Invalid("frame size")),
+            _ => return Ok(Some(std::borrow::Cow::Borrowed(message))),
         };
-        if !piece {
-            if !self.buf.is_empty() {
-                self.buf.clear();
-                return Err(WireError::Invalid("frame between pieces"));
-            }
-            return Ok(Some(std::borrow::Cow::Borrowed(message)));
+        if body.is_empty() || message.len() > MAX_PIECE {
+            return Err(WireError::Invalid("piece size"));
         }
         if self.buf.len() + body.len() > self.limit {
-            self.buf = Vec::new();
             return Err(WireError::Invalid("frame size"));
         }
         self.buf.extend_from_slice(body);
@@ -773,7 +789,17 @@ fn put_attributes(w: &mut Vec<u8>, a: &Attributes) {
     }
 }
 
+/// An instance tree, depth first, without recursion (however deep it is).
 fn put_node(w: &mut Vec<u8>, node: &Node) {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        put_node_head(w, node);
+        stack.extend(node.children.iter().rev());
+    }
+}
+
+/// A node but its children, then how many follow it.
+fn put_node_head(w: &mut Vec<u8>, node: &Node) {
     put_id(w, node.id);
     match &node.class {
         NodeClass::Known(c) => put_var(w, u64::from(c.0) + 1),
@@ -794,9 +820,6 @@ fn put_node(w: &mut Vec<u8>, node: &Node) {
         put_str(w, t);
     }
     put_var(w, node.children.len() as u64);
-    for c in &node.children {
-        put_node(w, c);
-    }
 }
 
 fn put_voxel(w: &mut Vec<u8>, v: Voxel) {
@@ -1122,6 +1145,14 @@ fn put_to_server(w: &mut Vec<u8>, m: &ToServer) {
 
 // --- Reading --------------------------------------------------------------
 
+/// What decoding a frame of `len` bytes may reserve (saturating: on a
+/// 32-bit target a large frame's budget is all memory, and reserving
+/// fails rather than overflowing).
+fn budget(len: usize) -> usize {
+    len.saturating_mul(BUDGET_PER_BYTE)
+        .saturating_add(BUDGET_BASE)
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1155,7 +1186,7 @@ impl<'a> Reader<'a> {
             buf,
             pos: 2,
             net_depth: 0,
-            budget: buf.len().saturating_mul(BUDGET_PER_BYTE) + BUDGET_BASE,
+            budget: budget(buf.len()),
         })
     }
 
@@ -1229,8 +1260,6 @@ impl<'a> Reader<'a> {
         i32::try_from(self.zig()?).map_err(|_| WireError::Invalid("number"))
     }
 
-    /// A count of items each at least `min` bytes long, which must fit in
-    /// what's left.
     /// A count of items each at least `min` bytes long, and room for them,
     /// charged to the budget.
     fn vec<T>(&mut self, min: usize) -> Result<(usize, Vec<T>)> {
@@ -1247,7 +1276,12 @@ impl<'a> Reader<'a> {
             ));
         }
         self.budget -= bytes;
-        Ok((n, Vec::with_capacity(n)))
+        // What a 32-bit address space can't hold fails here, not in an
+        // abort.
+        let mut v = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| WireError::Invalid("frame contents (out of memory)"))?;
+        Ok((n, v))
     }
 
     fn count(&mut self, min: usize) -> Result<usize> {
@@ -1736,7 +1770,17 @@ impl<'a> Reader<'a> {
                 }
                 NetValue::EnumItem(e, value)
             }
-            net::DATA => NetValue::Data(self.value()?),
+            net::DATA => match self.value()? {
+                Value::EnumItem { enum_type, value } => {
+                    let known = (rook_reflection::database().enum_by_name(&enum_type))
+                        .is_some_and(|e| e.item_name(value).is_some());
+                    if !known {
+                        return Err(WireError::Invalid("enum item"));
+                    }
+                    NetValue::Data(Value::EnumItem { enum_type, value })
+                }
+                v => NetValue::Data(v),
+            },
             net::TABLE => {
                 self.enter_net()?;
                 let (n, mut entries) = self.vec::<(NetValue, NetValue)>(2)?;

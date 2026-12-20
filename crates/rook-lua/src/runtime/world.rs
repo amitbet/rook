@@ -247,6 +247,12 @@ pub struct World {
     /// Threads waiting for an invoke's reply, by call id.
     pub(crate) pending_calls: FxHashMap<u64, Thread>,
     pub(crate) next_call: u64,
+    /// Invokes delivered here whose callback hasn't answered yet, by the
+    /// caller's call id. One cancelled leaves; its runner stops.
+    pub(crate) incoming_invokes: rustc_hash::FxHashSet<u64>,
+    /// Invokes delivered here that answered or stopped since the session
+    /// last asked.
+    pub(crate) finished_invokes: Vec<u64>,
     pub log: Vec<LogEntry>,
     /// Calls to Roblox members Rook has no implementation of, by `Class.Member`.
     pub unimplemented: BTreeMap<String, u64>,
@@ -365,6 +371,8 @@ impl World {
             gui: rook_gui::Gui::default(),
             pending_calls: FxHashMap::default(),
             next_call: 0,
+            incoming_invokes: Default::default(),
+            finished_invokes: Vec::new(),
             log: Vec::new(),
             unimplemented: BTreeMap::new(),
             inert: BTreeMap::new(),
