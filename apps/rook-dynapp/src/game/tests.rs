@@ -2363,3 +2363,131 @@ fn a_ceiling_stops_a_jump_at_any_gravity() {
         );
     }
 }
+
+/// Farthest a character with the defaults (WalkSpeed 16, JumpPower 50)
+/// may get in `t` seconds of server time under `gravity`, across and
+/// down: its speeds (× 1.5 + 16) over `t` and the 0.5 s of latency a
+/// pose may spend at once (and a tick), gravity's pull on top, and the
+/// slack from where the server put it.
+fn reach(gravity: f32, t: f32) -> (f32, f32) {
+    let t = t + 0.5 + 2.0 * STEP as f32;
+    let (walking, jumping) = (16.0 * 1.5 + 16.0, 50.0 * 1.5 + 16.0);
+    let across = walking * t + 4.0;
+    let down = (f32::max(walking, jumping) + 16.0) * t + 0.75 * gravity * t * t + 4.0;
+    (across, down)
+}
+
+/// A joined client standing still under `gravity`, with its character.
+fn standing(gravity: f32) -> (Game, InstanceId) {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..15 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    game.host
+        .server()
+        .run_extra_script(&format!("workspace.Gravity = {gravity}"))
+        .expect("script runs");
+    game.tick(STEP * 2.0);
+    (game, root)
+}
+
+/// Poses `delta` from where the server has the character, each 30 Hz
+/// tick for `steps` (each followed, with `refused`, by one the server
+/// refuses): how far the server's copy got.
+fn burst(gravity: f32, delta: Vec3, refused: bool, steps: usize) -> Vec3 {
+    let (mut game, root) = standing(gravity);
+    let start = server_position(&game, root);
+    for _ in 0..steps {
+        let at = server_position(&game, root);
+        let mut poses = vec![pose_of(root, at + delta, Vec3::ZERO)];
+        if refused {
+            poses.push(pose_of(root, at, Vec3::X * 500.0));
+        }
+        assert!(game.binary("a", &wire::encode_to_server(&poses)).is_empty());
+        game.tick(STEP * 2.0);
+    }
+    server_position(&game, root) - start
+}
+
+/// A refused pose changes nothing about the walk it was refused from: a
+/// pose taken but not yet walked to isn't taken for a server's move when
+/// it is (which judged the next from scratch, with time to spare again).
+#[test]
+fn refused_poses_buy_no_distance() {
+    for gravity in [196.2, 0.0] {
+        for refused in [false, true] {
+            let t = 30.0 * 2.0 * STEP as f32;
+            let (across, down) = reach(gravity, t);
+            let moved = burst(gravity, Vec3::X * 19.0, refused, 30);
+            assert!(
+                moved.x <= across,
+                "g {gravity} {refused}: {moved} > {across}"
+            );
+            let moved = burst(gravity, -Vec3::Y * 19.0, refused, 30);
+            assert!(-moved.y <= down, "g {gravity} {refused}: {moved} > {down}");
+        }
+    }
+}
+
+/// Gravity near zero speeds a fall as little as none does: the time to
+/// drop is worked out without cancelling.
+#[test]
+fn slight_gravity_buys_no_fall() {
+    for gravity in [0.0, 1e-6, 1e-4, 1e-2, 10.0, 196.2] {
+        let t = 30.0 * 2.0 * STEP as f32;
+        let (_, down) = reach(gravity, t);
+        let moved = burst(gravity, -Vec3::Y * 10.0, false, 30);
+        assert!(-moved.y <= down, "g {gravity}: {moved} > {down}");
+    }
+}
+
+/// Whatever a client sends (near and far poses, wild speeds, taken or
+/// refused, bunched or spread out), the server's copy of its character
+/// gets no farther than its speeds allow over the time.
+#[test]
+fn no_sequence_of_poses_outruns_the_limits() {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32
+    };
+    for round in 0..9 {
+        let gravity = [0.0, 1e-4, 196.2][round % 3];
+        // Each round pushes one way, as an exploit would.
+        let way = [Vec3::X, -Vec3::Y, Vec3::new(1.0, -1.0, 1.0).normalize()][round / 3];
+        let (mut game, root) = standing(gravity);
+        let start = server_position(&game, root);
+        let began = game.host.server().now();
+        let ticks = 60;
+        for _ in 0..ticks {
+            let at = server_position(&game, root);
+            let n = 1 + (next() * 4.0) as usize;
+            let poses: Vec<ToServer> = (0..n)
+                .map(|_| {
+                    let size = [0.5, 3.0, 20.0, 200.0][(next() * 4.0) as usize % 4];
+                    let d = way * size * next()
+                        + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * size * 0.1;
+                    let speed = [0.0, 16.0, 90.0, 400.0][(next() * 4.0) as usize % 4];
+                    let v = Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * speed;
+                    pose_of(root, at + d, v)
+                })
+                .collect();
+            game.binary("a", &wire::encode_to_server(&poses));
+            if next() < 0.7 {
+                game.tick(STEP * 2.0);
+            }
+        }
+        let moved = server_position(&game, root) - start;
+        let elapsed = (game.host.server().now() - began) as f32;
+        let (across, down) = reach(gravity, elapsed);
+        let flat = Vec3::new(moved.x, 0.0, moved.z).length();
+        assert!(flat <= across, "round {round}: {moved} across > {across}");
+        assert!(-moved.y <= down, "round {round}: {moved} down > {down}");
+        let up = (50.0 * 1.5 + 16.0) * (elapsed + 0.5 + 2.0 * STEP as f32) + 4.0;
+        assert!(moved.y <= up, "round {round}: {moved} up > {up}");
+    }
+}

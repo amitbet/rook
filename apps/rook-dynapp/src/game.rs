@@ -133,6 +133,9 @@ struct Motion {
     time: f64,
     linear: Vec3,
     spare: f32,
+    /// `at` and `linear` are where the server put it (a script's move),
+    /// which the client's copy may trail by the slack.
+    moved: bool,
 }
 
 /// How a client's poses may move what it simulates, in the server's time.
@@ -170,6 +173,16 @@ pub struct PoseLimits {
     /// than a Humanoid's air control slows it (143), so an honest coast
     /// fits.
     pub coast_decay: f32,
+}
+
+impl Motion {
+    /// The server put it at `at`, moving at `linear`: judged from there
+    /// on, with the time it had.
+    fn moved(&mut self, at: Vec3, linear: Vec3) {
+        self.at = at;
+        self.linear = linear;
+        self.moved = true;
+    }
 }
 
 impl Default for PoseLimits {
@@ -475,10 +488,13 @@ impl Game {
                 if let Some(shown) = shown
                     && self.server_moved(part, shown)
                 {
+                    let server = self.server_pose(part);
                     let walk = &mut self.clients[index].walks[w];
                     walk.pending = None;
-                    walk.shown = None;
-                    walk.motion = None;
+                    walk.shown = server.map(|(cf, _)| cf);
+                    if let (Some(m), Some((cf, v))) = (&mut walk.motion, server) {
+                        m.moved(cf.position, v);
+                    }
                     continue;
                 }
                 let cframe = match from {
@@ -501,6 +517,14 @@ impl Game {
                 );
             }
         }
+    }
+
+    /// Where the server has `part` and how fast it moves.
+    fn server_pose(&self, part: InstanceId) -> Option<(CFrame, Vec3)> {
+        let dom = &self.host.server().runtime().world().dom;
+        let cf = dom.cframe_property(part, "CFrame")?;
+        let v = (dom.vector3_property(part, "AssemblyLinearVelocity")).unwrap_or_default();
+        Some((cf, v))
     }
 
     /// Whether the server has `part` somewhere other than `shown`, where a
@@ -532,19 +556,10 @@ impl Game {
             .position(|w| w.part == pose.part);
         let walk = at.map(|i| self.clients[index].walks[i]);
         let Some(motion) = self.plausible(index, &pose, walk.as_ref()) else {
-            // The client is put back where the server has it, moving as
-            // the server has it: its next pose goes on from there (no
-            // more time, though).
-            if let Some(i) = at
-                && let Some(m) = &mut self.clients[index].walks[i].motion
-            {
-                let dom = &self.host.server().runtime().world().dom;
-                if let Some(cf) = dom.cframe_property(pose.part, "CFrame") {
-                    m.at = cf.position;
-                }
-                m.linear =
-                    (dom.vector3_property(pose.part, "AssemblyLinearVelocity")).unwrap_or_default();
-            }
+            // Nothing about the walk changes: the client is put back
+            // where the last pose taken puts it (the correction goes
+            // after the tick's walk), and goes on from there with the
+            // time it has left.
             // A part the engine gave the client goes back to the server.
             let mut w = self.host.server().runtime().world_mut();
             if rook_lua::revoke_automatic(&mut w, pose.part)
@@ -645,27 +660,37 @@ impl Game {
             )
         };
         // Judged from the last pose taken, unless the server has put the
-        // part somewhere else since (a script's move): then from there.
-        let fresh = Motion {
-            at: here,
-            time: now,
-            linear: moving,
-            spare: latency,
+        // part somewhere else since the walk to it did (a script's move):
+        // then from there, but with no more time than it had. Only what
+        // the client hasn't moved before starts afresh.
+        let last = match walk.and_then(|w| Some((w, w.motion?))) {
+            Some((w, mut m)) => {
+                let idle = w.pending.is_none();
+                if idle
+                    && w.shown
+                        .is_none_or(|s| s.position.distance(here) >= SERVER_MOVE)
+                {
+                    m.moved(here, moving);
+                }
+                m
+            }
+            None => Motion {
+                at: here,
+                time: now,
+                linear: moving,
+                spare: latency,
+                moved: true,
+            },
         };
-        let last = walk
-            .and_then(|w| Some((w, w.motion?)))
-            .filter(|(w, m)| w.pending.is_some() || m.at.distance(here) < SERVER_MOVE)
-            .map(|(_, m)| m);
-        // A move from where the server has it may be off by the slack
+        // A move from where the server put it may be off by the slack
         // (the client's copy trailing the server's); one from the last
         // pose taken, by nothing: each pose would otherwise go that much
         // farther.
-        let slack = if last.is_some() {
-            0.0
-        } else {
+        let slack = if last.moved {
             limits.displacement_slack
+        } else {
+            0.0
         };
-        let last = last.unwrap_or(fresh);
         let gap = (now - last.time).clamp(0.0, limits.max_gap.max(0.0)) as f32;
         let time = gap + last.spare.min(latency);
         // How long going `distance` (less the slack) takes at `speed`.
@@ -683,7 +708,10 @@ impl Game {
             Posed::Character(Some((walk_speed, jump))) => {
                 let k = limits.character_factor;
                 let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).length();
+                // Gravity too slight to speed a fall within the time a
+                // pose has (under 1e-3 studs/s²) is none.
                 let pull = gravity * k;
+                let pull = if pull < 1e-3 { 0.0 } else { pull };
                 // Its own speeds, or faster ones it had (thrown, or off a
                 // moving seat) as they fall off with the server's time
                 // since: friction across, gravity up. Moves go at most as
@@ -719,14 +747,17 @@ impl Game {
                 };
                 let d = to - last.at;
                 let drop = (-d.y - slack).max(0.0);
+                // t = 2d / (v0 + √(v0² + 2gd)): no cancellation as g → 0,
+                // where it's d / v0.
                 let dropping = if drop == 0.0 {
                     0.0
-                } else if pull > 0.0 {
-                    ((falling * falling + 2.0 * pull * drop).sqrt() - falling) / pull
-                } else if falling > 0.0 {
-                    drop / falling
                 } else {
-                    f32::INFINITY
+                    let reach = (falling * falling + 2.0 * pull * drop).sqrt() + falling;
+                    if reach > 0.0 {
+                        2.0 * drop / reach
+                    } else {
+                        f32::INFINITY
+                    }
                 };
                 over(flat(d), across)
                     .max(over(d.y.max(0.0), up))
@@ -754,6 +785,7 @@ impl Game {
             time: now,
             linear: v,
             spare: (time - needed).min(latency),
+            moved: false,
         })
     }
 
