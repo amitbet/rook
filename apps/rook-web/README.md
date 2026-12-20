@@ -6,9 +6,52 @@ WebAssembly instance, the world draws with Rook's own renderer
 (rook-scene, rook-render on wgpu) through **WebGPU**, LocalScripts run in
 Luau, and the keyboard and mouse drive the character.
 
-The page plays the DynApp server's original sample world
-(`apps/rook-dynapp/src/sample.luau`), built by a server script, so it
-ships no place file.
+It plays either in the page (the DynApp server's original sample world,
+`apps/rook-dynapp/src/sample.luau`, built by a server script, so it ships
+no place file) or on a **hosted Rook server** (`apps/rook-dynapp`) over a
+WebSocket, as a full client: its own Luau, physics and character, beside
+other full clients and Rook Play's viewers.
+
+## Page modes and API
+
+`index.html`/`main.js` pick a mode from the URL:
+
+- `?local` (or no `?dev`): the sample world, its server in the page.
+- `?dev=ws://127.0.0.1:19280/play[&name=Ann]`: a hosted server's `/play`,
+  joined over a socket the page opens (the page must come from the same
+  origin, e.g. `http://127.0.0.1:19280/web/`, which the server's public
+  listener checks).
+- `?stats` adds GPU, frame times and traffic to the overlay.
+
+A wrapper (the DynApp page) drives the module itself:
+
+```js
+import init, { RookWeb } from "./rook_web.js";
+await init();
+const rook = await RookWeb.create(canvas);       // GPU, fonts, input, frame loop
+const open = () => appShell.servers.websocket({ api: "amit-bet/rook", path: "/play" });
+rook.connect(await open(), "Ann", open);         // socket: open, binaryType arraybuffer
+// or: rook.play_local();
+setInterval(() => {
+  overlay.textContent = rook.status() ?? "";     // joining, refused, disconnected, GPU lost
+  for (const line of rook.take_chat()) show(line); // "Bob: hi", "Bob joined", ...
+}, 250);
+chatInput.onchange = () => rook.chat(chatInput.value);
+```
+
+`connect(socket, name, reopen?)`: `reopen` is `() => Promise<WebSocket>`;
+with it, a close the server means as "join again" (4001 world replaced,
+4002 or 1008 fell behind) opens a new socket and joins again (up to five
+times in a row); without it, or on any other close, `status()` says
+disconnected. Also: `traffic()` (`[down, up]` bytes), `frame_stats()`,
+`character_position()`, `character_position_of(name)`,
+`model_part_positions(model)`, `run_local_script(src)`, `key(code, down)`,
+`audio_heard()`, `lose_device()` (debugging and tests). `RookWeb.start(canvas)`
+is `create` then `play_local`.
+
+Chat: the page's box opens with Enter or `/` (captured before the
+game's keys); while it has focus keys type there and the game lets go
+of what was held. Enter sends `{"t":"chat","text"}`, Escape cancels.
 
 ## How it runs
 
@@ -22,6 +65,17 @@ ships no place file.
   link would pace itself by what arrives instead. Natively the server, the
   renderer and the content loader have threads; here they run inline
   (see "Later" for where workers fit).
+- **Over a WebSocket** (`src/net.rs`, `src/socket.rs`). The page's
+  socket pushes each message into a queue (one copy out of the browser's
+  buffer; sends are one copy in), and the frame drains it: the text
+  join (`wire::VERSION`, `database_fingerprint()`), the text welcome (or
+  error), then the binary `Joined` (every binary message goes through a
+  `wire::Reassembler`, so a large world's pieces join), which builds the
+  client. Then each binary frame is a tick's `ToClient` batch, applied
+  as it arrives; the client steps by the page's frame time and sends one
+  `encode_to_server` frame per step when it has anything (60 Hz while
+  walking). Chat and presence are text. `src/net/tests.rs` runs two page
+  clients against the hosted server's own `Game` natively.
 - **The `Link` seam** (`src/link.rs`). The client side (`src/play.rs`)
   only consumes what a server sends a joined player (`Joined`, then
   `ToClient`) and produces `ToServer`:
@@ -186,6 +240,12 @@ and its depth format is chosen once at setup.
 - Web Workers with SharedArrayBuffer (needs cross-origin isolation): the
   server behind the `Link` seam, the content loader's decoding, Rapier's
   pool, and drawing from a worker's OffscreenCanvas.
-- The WebSocket link to a hosted server (`rook_engine::session::wire`).
+- A full client's character doesn't push loose parts the server
+  simulates: Rook has no automatic network-ownership hand-off, and a
+  client treats assemblies it doesn't own as fixed, so the character
+  stops against them (natively too). A viewer's server-walked character
+  does push them.
+- Poses go up at the client's step rate (60 Hz); 30 Hz, the server's
+  tick, would halve the upstream.
 - A `fetch` network for HttpService and assets, and the system
   clipboard.

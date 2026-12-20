@@ -3,8 +3,8 @@
 //! player ([`Joined`], then [`ToClient`]) and produces [`ToServer`]; a
 //! [`Link`] carries them. [`LocalLink`] runs the server in the page, in
 //! the same Wasm instance, as Studio's Play mode runs it beside the
-//! client; a link over a WebSocket to a hosted server is the other
-//! implementation this leaves room for, with the client unchanged.
+//! client; [`crate::net::WireLink`] talks to a hosted server over a
+//! WebSocket, with the client unchanged.
 
 use rook_engine::session::host::{Joined, ServerHost, ToClient, ToServer};
 use rook_engine::{DataModel, Options};
@@ -40,6 +40,22 @@ pub trait Link {
     /// oldest first. The local link steps its server by `dt` here; a
     /// remote one keeps its own time and only drains what arrived.
     fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>);
+
+    /// Send what [`send`](Self::send) was handed since the last call:
+    /// the client calls this once per step, so a remote link sends one
+    /// frame a step (the local one has nothing to send).
+    fn flush(&mut self) {}
+
+    /// What the link heard besides the game since the last call (chat,
+    /// presence, errors, a closed socket).
+    fn take_events(&mut self) -> Vec<crate::net::Event> {
+        Vec::new()
+    }
+
+    /// Bytes each way, for a link that has a wire.
+    fn traffic(&self) -> Option<crate::net::Traffic> {
+        None
+    }
 
     /// The server's script output since the last call, for the page's
     /// console. A remote server keeps its own.

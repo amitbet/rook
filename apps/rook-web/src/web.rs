@@ -18,11 +18,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Once};
+use std::sync::Once;
 
-use rook_content::Resolver;
 use rook_dom::InstanceId;
-use rook_engine::{InputEvent, MouseLock, console};
+use rook_engine::{InputEvent, MouseLock, Options, console};
 use rook_render::WindowSurface;
 use rook_scene::{Installed, SceneCache};
 use wasm_bindgen::JsCast;
@@ -30,7 +29,9 @@ use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent, WheelEvent};
 
 use crate::input::{Held, fit, wheel_steps};
+use crate::net::{Event, Traffic};
 use crate::play::Play;
+use crate::socket::{Connection, Polled, Socket};
 
 #[allow(
     unsafe_code,
@@ -129,6 +130,8 @@ struct Stats {
     since: f64,
     /// The last full second's summary.
     last: String,
+    /// Bytes each way at the start of this second, over a wire link.
+    traffic: Option<Traffic>,
 }
 
 /// Times the page makes a new GPU surface after losing one before it
@@ -142,9 +145,18 @@ struct App {
     canvas: HtmlCanvasElement,
     /// `None` while a lost one is being made again.
     surface: Option<WindowSurface>,
-    content: Arc<Resolver>,
-    scene: SceneCache,
-    play: Play,
+    options: Options,
+    /// The game being played and drawn; `None` before one starts, and
+    /// while joining (again).
+    game: Option<Game>,
+    /// The hosted server, when the game is played on one.
+    connection: Option<Connection>,
+    /// Joins again since the last that worked.
+    rejoins: u32,
+    /// A close asked to join again; the frame loop starts it.
+    rejoin_wanted: bool,
+    /// Chat and presence lines the page hasn't shown yet.
+    chat: Vec<String>,
     /// Input since the last frame, applied as it starts.
     events: Vec<InputEvent>,
     /// Keys and buttons the game was told are down.
@@ -169,6 +181,19 @@ struct App {
     clock: f64,
     stats: Stats,
 }
+
+/// A game: its client (with its server, or the link to one) and the
+/// scene drawn from it.
+#[derive(Debug)]
+struct Game {
+    play: Play,
+    scene: SceneCache,
+}
+
+/// Joins again in a row before the page gives up, and the wait before
+/// each.
+const REJOINS: u32 = 5;
+const REJOIN_WAIT_MS: i32 = 1000;
 
 /// The game in a page: made by [`RookWeb::start`], which keeps drawing
 /// it into the canvas until the page closes.
@@ -234,47 +259,30 @@ async fn make_surface(canvas: &HtmlCanvasElement) -> Result<WindowSurface, Strin
 
 #[wasm_bindgen]
 impl RookWeb {
-    /// Start the sample world in Play mode and draw it into `canvas`
-    /// from the next animation frame on. Fails if the browser has no
-    /// WebGPU adapter, or the world doesn't start.
-    pub async fn start(canvas: HtmlCanvasElement) -> Result<RookWeb, JsValue> {
+    /// Get ready to draw into `canvas`: the GPU, Rook's fonts, the
+    /// page's input and the frame loop. Nothing plays until
+    /// [`play_local`](Self::play_local) or [`connect`](Self::connect).
+    /// Fails if the browser has no WebGPU adapter.
+    pub async fn create(canvas: HtmlCanvasElement) -> Result<RookWeb, JsValue> {
         crate::platform::install();
         load_fonts().await;
-        let mut surface = make_surface(&canvas)
+        let surface = make_surface(&canvas)
             .await
             .map_err(|e| js_error(format!("Couldn't start drawing (WebGPU): {e}")))?;
         let gpu = surface.renderer().gpu().to_owned();
         console::print_message(rook_lua::MessageType::Info, &format!("GPU: {gpu}"));
-
-        let options = crate::options();
-        let content = options
-            .content
-            .clone()
-            .expect("the page's options have content");
-        let load_start = now_ms();
-        let mut play = crate::play_sample(&options).map_err(js_error)?;
-        let (width, height) = surface.size();
-        play.set_viewport(width, height);
-        let camera = play.camera();
-        let mut scene = SceneCache::for_data_model(play.view_mut(), &content, camera.position);
-        let renderer = surface.renderer_mut();
-        Installed::find(&content).apply(renderer);
-        scene.show_all(renderer);
-        console::print_message(
-            rook_lua::MessageType::Info,
-            &format!("Loaded the sample world in {:.0} ms", now_ms() - load_start),
-        );
         // The device opens with the first sound, and plays once the
         // player has pressed something (`resume_audio`).
         let audio = rook_audio::Output::new(rook_audio::Device::Default, 1.0);
-        play.view_mut()
-            .set_output_devices(rook_audio::output_devices());
         let app = Rc::new(RefCell::new(App {
             canvas: canvas.clone(),
             surface: Some(surface),
-            content,
-            scene,
-            play,
+            options: crate::options(),
+            game: None,
+            connection: None,
+            rejoins: 0,
+            rejoin_wanted: false,
+            chat: Vec::new(),
             events: Vec::new(),
             held: Held::default(),
             lock: MouseLock::Free,
@@ -292,11 +300,112 @@ impl RookWeb {
         Ok(RookWeb { app })
     }
 
+    /// [`create`](Self::create), then [`play_local`](Self::play_local).
+    pub async fn start(canvas: HtmlCanvasElement) -> Result<RookWeb, JsValue> {
+        let rook = Self::create(canvas).await?;
+        rook.play_local()?;
+        Ok(rook)
+    }
+
+    /// Play the sample world in Play mode, its server in the page.
+    pub fn play_local(&self) -> Result<(), JsValue> {
+        let mut app = self.app.borrow_mut();
+        app.connection = None;
+        let load_start = now_ms();
+        let play = crate::play_sample(&app.options).map_err(js_error)?;
+        app.begin(play);
+        console::print_message(
+            rook_lua::MessageType::Info,
+            &format!("Loaded the sample world in {:.0} ms", now_ms() - load_start),
+        );
+        Ok(())
+    }
+
+    /// Play on a hosted server through `socket`, an open WebSocket to its
+    /// `/play` (the DynApp wrapper's `appShell.servers.websocket`), as
+    /// `name`. `reopen`, if given, is `() => Promise<WebSocket>` opening
+    /// another socket to the same server: the page joins again through it
+    /// when the server asks (the world was replaced, or the client fell
+    /// behind). The game starts once the server's world arrives;
+    /// [`status`](Self::status) says how joining goes.
+    pub fn connect(
+        &self,
+        socket: web_sys::WebSocket,
+        name: String,
+        reopen: Option<js_sys::Function>,
+    ) -> Result<(), JsValue> {
+        let socket = Socket::attach(socket)?;
+        let mut app = self.app.borrow_mut();
+        app.game = None;
+        app.rejoins = 0;
+        app.status = Some(format!("Joining as {name}…"));
+        app.connection = Some(Connection::new(socket, name, reopen));
+        Ok(())
+    }
+
+    /// Say `text` in chat (to everyone on a hosted server; in the page's
+    /// own Play mode only the page shows it).
+    pub fn chat(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let mut app = self.app.borrow_mut();
+        let joined = app.game.is_some();
+        match &app.connection {
+            Some(connection) if joined => {
+                connection.socket.send_text(&crate::net::chat_message(text));
+            }
+            Some(_) => {}
+            None => app.chat.push(format!("You: {text}")),
+        }
+    }
+
+    /// Chat and presence lines since the last call, for the page to show.
+    pub fn take_chat(&self) -> Vec<String> {
+        std::mem::take(&mut self.app.borrow_mut().chat)
+    }
+
+    /// Bytes `[down, up]` over the link to a hosted server since joining
+    /// (`[0, 0]` in the page's own Play mode).
+    pub fn traffic(&self) -> Vec<f64> {
+        let app = self.app.borrow();
+        let t = app
+            .game
+            .as_ref()
+            .and_then(|g| g.play.traffic())
+            .unwrap_or_default();
+        vec![t.down as f64, t.up as f64]
+    }
+
     /// Where the local player's character stands, `[x, y, z]` in studs,
     /// or nothing before it spawns (debugging and tests).
     pub fn character_position(&self) -> Option<Vec<f32>> {
         let app = self.app.borrow();
-        app.play.character_position().map(|p| p.to_array().to_vec())
+        let game = app.game.as_ref()?;
+        game.play
+            .character_position()
+            .map(|p| p.to_array().to_vec())
+    }
+
+    /// Where the player named `name`'s character stands, as this page
+    /// sees it (debugging and tests).
+    pub fn character_position_of(&self, name: &str) -> Option<Vec<f32>> {
+        let app = self.app.borrow();
+        let game = app.game.as_ref()?;
+        let p = game.play.character_position_of(name)?;
+        Some(p.to_array().to_vec())
+    }
+
+    /// The positions of the parts in the Workspace model `model`, flat
+    /// `[x, y, z, x, y, z, ...]` (debugging and tests).
+    pub fn model_part_positions(&self, model: &str) -> Vec<f32> {
+        let app = self.app.borrow();
+        let Some(game) = app.game.as_ref() else {
+            return Vec::new();
+        };
+        let parts = game.play.model_part_positions(model);
+        parts.iter().flat_map(glam::Vec3::to_array).collect()
     }
 
     /// The last second's frame times, for a debug overlay.
@@ -338,12 +447,9 @@ impl RookWeb {
 
     /// Run `source` as a LocalScript on the client (debugging).
     pub fn run_local_script(&self, source: &str) -> Result<(), JsValue> {
-        self.app
-            .borrow()
-            .play
-            .view()
-            .run_extra_script(source)
-            .map_err(js_error)
+        let app = self.app.borrow();
+        let game = app.game.as_ref().ok_or("no game is playing")?;
+        game.play.view().run_extra_script(source).map_err(js_error)
     }
 
     /// Queue a key as the keyboard would (`code` is a
@@ -410,6 +516,9 @@ fn run_frames(app: Rc<RefCell<App>>) {
     let next = tick.clone();
     *tick.borrow_mut() = Some(Closure::new(move |now: f64| {
         let broken = app.borrow_mut().frame(now);
+        if std::mem::take(&mut app.borrow_mut().rejoin_wanted) {
+            wasm_bindgen_futures::spawn_local(rejoin(app.clone()));
+        }
         match broken {
             None => {
                 if let Some(f) = next.borrow().as_ref() {
@@ -455,21 +564,16 @@ async fn recover(app: Rc<RefCell<App>>, why: String) {
     };
     sleep_ms(RECOVERY_WAIT_MS).await;
     match make_surface(&canvas).await {
-        Ok(mut surface) => {
+        Ok(surface) => {
             {
                 let mut guard = app.borrow_mut();
                 let a = &mut *guard;
-                let (width, height) = surface.size();
-                a.play.set_viewport(width, height);
-                let camera = a.play.camera();
+                a.surface = Some(surface);
                 // Everything the old device held (meshes, images) goes
                 // to the new one: a scene made anew sends it all.
-                a.scene =
-                    SceneCache::for_data_model(a.play.view_mut(), &a.content, camera.position);
-                let renderer = surface.renderer_mut();
-                Installed::find(&a.content).apply(renderer);
-                a.scene.show_all(renderer);
-                a.surface = Some(surface);
+                if let Some(game) = a.game.take() {
+                    a.begin(game.play);
+                }
                 a.status = None;
                 a.last = None;
             }
@@ -479,6 +583,48 @@ async fn recover(app: Rc<RefCell<App>>, why: String) {
         Err(e) => {
             let why = format!("{why}; then couldn't start drawing again: {e}");
             Box::pin(recover(app, why)).await;
+        }
+    }
+}
+
+/// Join the hosted server again through a new socket (the connection's
+/// `reopen`), after a close that asked for it: up to [`REJOINS`] times
+/// in a row, then the page says it was disconnected.
+async fn rejoin(app: Rc<RefCell<App>>) {
+    let (reopen, name) = {
+        let mut a = app.borrow_mut();
+        let Some(connection) = a.connection.as_ref() else {
+            return;
+        };
+        let (reopen, name) = (connection.reopen.clone(), connection.name.clone());
+        a.rejoins += 1;
+        if a.rejoins > REJOINS {
+            a.status = Some("Disconnected: couldn't join again. Reload the page to retry.".into());
+            a.connection = None;
+            return;
+        }
+        (reopen, name)
+    };
+    let Some(reopen) = reopen else {
+        return;
+    };
+    sleep_ms(REJOIN_WAIT_MS).await;
+    let opened = match reopen.call0(&JsValue::NULL) {
+        Ok(promise) => wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await,
+        Err(e) => Err(e),
+    };
+    let socket = opened.and_then(JsCast::dyn_into::<web_sys::WebSocket>);
+    match socket.and_then(Socket::attach) {
+        Ok(socket) => {
+            let mut a = app.borrow_mut();
+            if let Some(connection) = a.connection.take() {
+                connection.socket.close();
+                a.connection = Some(Connection::new(socket, name, connection.reopen));
+            }
+        }
+        Err(e) => {
+            web_sys::console::warn_1(&format!("Rook: couldn't open a socket again: {e:?}").into());
+            app.borrow_mut().rejoin_wanted = true;
         }
     }
 }
@@ -494,6 +640,98 @@ async fn sleep_ms(ms: i32) {
 }
 
 impl App {
+    /// Start drawing and playing `play`: its scene, sent to the renderer.
+    fn begin(&mut self, mut play: Play) {
+        let content = self
+            .options
+            .content
+            .clone()
+            .expect("the page's options have content");
+        if let Some(surface) = &mut self.surface {
+            let (width, height) = surface.size();
+            play.set_viewport(width, height);
+        }
+        let camera = play.camera();
+        let mut scene = SceneCache::for_data_model(play.view_mut(), &content, camera.position);
+        if let Some(surface) = &mut self.surface {
+            let renderer = surface.renderer_mut();
+            Installed::find(&content).apply(renderer);
+            scene.show_all(renderer);
+        }
+        if self.audio.is_some() {
+            play.view_mut()
+                .set_output_devices(rook_audio::output_devices());
+        }
+        self.heard = false;
+        self.lock = MouseLock::Free;
+        self.game = Some(Game { play, scene });
+    }
+
+    /// Move joining a hosted server along, and start the game once its
+    /// world arrives.
+    fn poll_connection(&mut self) {
+        let Some(connection) = &mut self.connection else {
+            return;
+        };
+        match connection.poll() {
+            Polled::Nothing => {}
+            Polled::Joined(link, joined) => {
+                let name = connection.name.clone();
+                match crate::play_remote(link, &joined, &self.options) {
+                    Ok(play) => {
+                        self.begin(play);
+                        self.rejoins = 0;
+                        self.status = None;
+                        self.chat.push(format!("Joined as {name}"));
+                    }
+                    Err(e) => {
+                        self.status = Some(format!("Couldn't start the game: {e}"));
+                        self.connection = None;
+                    }
+                }
+            }
+            Polled::Failed(event) => self.heard_event(event),
+        }
+    }
+
+    /// Show what the link heard; a close that asks to join again does.
+    fn heard_event(&mut self, event: Event) {
+        match event {
+            Event::Chat { from, text } => self.chat.push(format!("{from}: {text}")),
+            Event::Presence { name, joined } => {
+                let verb = if joined { "joined" } else { "left" };
+                self.chat.push(format!("{name} {verb}"));
+            }
+            Event::Error(why) => {
+                web_sys::console::warn_1(&format!("Rook server: {why}").into());
+                if self.game.is_none() {
+                    self.status = Some(format!("The server refused: {why}"));
+                    self.connection = None;
+                } else {
+                    self.chat.push(format!("[server] {why}"));
+                }
+            }
+            Event::Closed { code, reason } => {
+                self.game = None;
+                self.release_all();
+                self.events.clear();
+                let can_rejoin = self.connection.as_ref().is_some_and(|c| c.reopen.is_some());
+                if crate::net::rejoins(code) && can_rejoin {
+                    self.status = Some(format!("Joining again ({code} {reason})…"));
+                    self.rejoin_wanted = true;
+                } else {
+                    let why = if reason.is_empty() {
+                        format!("code {code}")
+                    } else {
+                        format!("{code} {reason}")
+                    };
+                    self.status = Some(format!("Disconnected ({why})."));
+                    self.connection = None;
+                }
+            }
+        }
+    }
+
     /// Queue `event` for the next frame, unless it releases what the game
     /// doesn't hold or presses what it does ([`Held`]).
     fn queue(&mut self, event: InputEvent) {
@@ -531,38 +769,49 @@ impl App {
         self.last = Some(now);
 
         self.follow_size();
+        self.poll_connection();
+        let Some(game) = &mut self.game else {
+            // Nothing plays yet: the canvas keeps what it last showed.
+            self.events.clear();
+            return None;
+        };
         for event in self.events.drain(..) {
-            self.play.input(event);
+            game.play.input(event);
         }
         let dt = dt.min(crate::link::MAX_FRAME);
         self.clock += dt;
-        self.play.advance(dt);
+        game.play.advance(dt);
+        for event in game.play.take_events() {
+            self.heard_event(event);
+        }
         self.print_logs();
         self.follow_mouse_lock();
         self.play_sound();
 
-        let camera = self.play.camera();
+        let game = self.game.as_mut()?;
+        let camera = game.play.camera();
         let surface = self.surface.as_mut()?;
         let (width, height) = surface.size();
-        self.scene.set_view(&camera, width, height);
-        let changes = self.scene.update(self.play.view_mut(), camera.position);
-        changes.apply(&self.scene, surface.renderer_mut());
+        game.scene.set_view(&camera, width, height);
+        let changes = game.scene.update(game.play.view_mut(), camera.position);
+        changes.apply(&game.scene, surface.renderer_mut());
         surface.draw(&camera, self.clock, || {});
         if surface.presented() {
             self.recoveries = 0;
         }
+        let traffic = game.play.traffic();
 
-        self.note_stats(now, now_ms() - start, interval);
+        self.note_stats(now, now_ms() - start, interval, traffic);
         None
     }
 
     /// Tell the audio device what the game hears now.
     fn play_sound(&mut self) {
-        let Some(audio) = &mut self.audio else {
+        let (Some(audio), Some(game)) = (&mut self.audio, &self.game) else {
             return;
         };
         // In silence the device was told of, there is nothing to gather.
-        let view = self.play.view();
+        let view = game.play.view();
         let heard = view.hears_anything();
         if heard || self.heard {
             audio.sync(&view.mix());
@@ -581,8 +830,10 @@ impl App {
         if (width, height) != surface.size() {
             self.canvas.set_width(width);
             self.canvas.set_height(height);
-            if surface.resize(width, height) {
-                self.play.set_viewport(width, height);
+            if surface.resize(width, height)
+                && let Some(game) = &mut self.game
+            {
+                game.play.set_viewport(width, height);
             }
         }
     }
@@ -593,7 +844,10 @@ impl App {
     /// as movement, locked or not; a lock the browser took away (Escape)
     /// is asked for again with the next press ([`listen`]).
     fn follow_mouse_lock(&mut self) {
-        let want = self.play.mouse_lock();
+        let want = self
+            .game
+            .as_ref()
+            .map_or(MouseLock::Free, |g| g.play.mouse_lock());
         if want == self.lock {
             return;
         }
@@ -617,7 +871,10 @@ impl App {
     }
 
     fn print_logs(&mut self) {
-        for (side, entry) in self.play.take_logs() {
+        let Some(game) = &mut self.game else {
+            return;
+        };
+        for (side, entry) in game.play.take_logs() {
             let line = match &entry.source {
                 Some(source) => format!("{}  -  {side} - {source}", entry.message),
                 None => format!("{}  -  {side}", entry.message),
@@ -632,7 +889,7 @@ impl App {
         }
     }
 
-    fn note_stats(&mut self, now: f64, work: f64, interval: f64) {
+    fn note_stats(&mut self, now: f64, work: f64, interval: f64, traffic: Option<Traffic>) {
         let s = &mut self.stats;
         s.frames += 1;
         s.work += work;
@@ -640,6 +897,7 @@ impl App {
         s.interval += interval;
         if s.since == 0.0 {
             s.since = now;
+            s.traffic = traffic;
         }
         if now - s.since >= 1000.0 {
             let n = f64::from(s.frames);
@@ -650,10 +908,20 @@ impl App {
                 s.worst,
                 s.interval / n
             );
+            if let (Some(then), Some(now_t)) = (s.traffic, traffic) {
+                let secs = (now - s.since) / 1000.0;
+                let rate = |a: u64, b: u64| (b.saturating_sub(a)) as f64 / secs / 1024.0;
+                s.last.push_str(&format!(
+                    ", net {:.1} KiB/s down / {:.1} KiB/s up",
+                    rate(then.down, now_t.down),
+                    rate(then.up, now_t.up)
+                ));
+            }
             web_sys::console::debug_1(&format!("Rook: {}", s.last).into());
             *s = Stats {
                 last: std::mem::take(&mut s.last),
                 since: now,
+                traffic,
                 ..Stats::default()
             };
         }

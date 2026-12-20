@@ -9,10 +9,13 @@ pub mod chime;
 pub mod input;
 pub mod keys;
 pub mod link;
+pub mod net;
 pub mod platform;
 pub mod play;
 pub mod stdio;
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod socket;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasi;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -25,8 +28,9 @@ use rook_content::resolver::{Config, ProviderKind};
 use rook_engine::Options;
 use rook_platform::endpoints::Endpoints;
 
-use crate::link::LocalLink;
+use crate::link::{Link, LocalLink};
 use crate::play::Play;
+use rook_engine::session::host::Joined;
 
 /// The world the page plays: the DynApp server's original sample world,
 /// built by a server script, so the page carries no place file.
@@ -76,6 +80,17 @@ pub fn play_sample(options: &Options) -> Result<Play, String> {
     let server = LocalLink::sample(options, SAMPLE)?;
     let (link, joined) = LocalLink::join(server, PLAYER.0, PLAYER.1).map_err(|e| e.to_string())?;
     Play::new(Box::new(link), &joined, options, &[CONTROLS])
+}
+
+/// Play on a server elsewhere: the client for the player `joined` made,
+/// with the page's controls, talking through `link`.
+pub fn play_remote(
+    link: Box<dyn Link>,
+    joined: &Joined,
+    options: &Options,
+) -> Result<Play, String> {
+    chime::install();
+    Play::new(link, joined, options, &[CONTROLS])
 }
 
 #[cfg(test)]

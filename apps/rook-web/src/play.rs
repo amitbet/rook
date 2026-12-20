@@ -91,6 +91,17 @@ impl Play {
         for msg in self.client.outgoing() {
             self.link.send(msg);
         }
+        self.link.flush();
+    }
+
+    /// What the link heard besides the game since the last call.
+    pub fn take_events(&mut self) -> Vec<crate::net::Event> {
+        self.link.take_events()
+    }
+
+    /// Bytes each way over the link's wire, if it has one.
+    pub fn traffic(&self) -> Option<crate::net::Traffic> {
+        self.link.traffic()
     }
 
     /// The camera to draw: the game's when a script drives it, else where
@@ -121,6 +132,36 @@ impl Play {
         let character = dom.ref_property(player, "Character")?;
         let root = dom.find_first_child(character, "HumanoidRootPart", false)?;
         dom.cframe_property(root, "CFrame").map(|cf| cf.position)
+    }
+
+    /// Where the player named `name`'s character stands on this client,
+    /// if it can see one (debugging and tests: other players' too).
+    pub fn character_position_of(&self, name: &str) -> Option<Vec3> {
+        let w = self.view().runtime().world();
+        let dom = &w.dom;
+        let players = dom.find_service("Players")?;
+        let player = dom.find_first_child(players, name, false)?;
+        let character = dom.ref_property(player, "Character")?;
+        let root = dom.find_first_child(character, "HumanoidRootPart", false)?;
+        dom.cframe_property(root, "CFrame").map(|cf| cf.position)
+    }
+
+    /// The positions of the parts in the Workspace model `model`, as this
+    /// client sees them (debugging and tests).
+    pub fn model_part_positions(&self, model: &str) -> Vec<Vec3> {
+        let w = self.view().runtime().world();
+        let dom = &w.dom;
+        let Some(model) = dom
+            .find_service("Workspace")
+            .and_then(|ws| dom.find_first_child(ws, model, false))
+        else {
+            return Vec::new();
+        };
+        dom.children(model)
+            .iter()
+            .filter_map(|&p| dom.cframe_property(p, "CFrame"))
+            .map(|cf| cf.position)
+            .collect()
     }
 
     /// Script output since the last call: the server's (where it runs in
