@@ -142,6 +142,11 @@ pub struct PoseLimits {
     /// arrive (network jitter), in seconds: moves may take that much more
     /// time than has passed, once, until time gives it back.
     pub latency: f64,
+    /// Most server time since the last pose taken a pose's move may use,
+    /// in seconds: a client silent longer can't then jump as far as it
+    /// could have walked meanwhile (a teleport); an honest one that
+    /// stalled is sent back where the server has it and walks on.
+    pub max_gap: f64,
     /// How far past what its speed allows a part may go from where the
     /// server has it (not from a pose taken), in studs.
     pub displacement_slack: f32,
@@ -164,6 +169,7 @@ impl Default for PoseLimits {
     fn default() -> Self {
         Self {
             latency: 0.5,
+            max_gap: 2.0,
             displacement_slack: 4.0,
             auto_max_speed: 500.0,
             auto_max_angular: 60.0,
@@ -568,8 +574,9 @@ impl Game {
     /// The time a pose's move takes at those speeds (each axis of a
     /// character's on its own: walking, jumping, falling from the speed it
     /// fell at under gravity) comes out of the server time since the last
-    /// pose taken, plus what's spare of [`PoseLimits::latency`]: early or
-    /// bunched-up poses spend that once, and only time gives it back.
+    /// pose taken (at most [`PoseLimits::max_gap`]), plus what's spare of
+    /// [`PoseLimits::latency`]: early or bunched-up poses spend that once,
+    /// and only time gives it back.
     fn plausible(&self, index: usize, pose: &Pose, walk: Option<&Walk>) -> Option<Motion> {
         let limits = self.pose_limits;
         let latency = limits.latency as f32;
@@ -611,7 +618,8 @@ impl Game {
             limits.displacement_slack
         };
         let last = last.unwrap_or(fresh);
-        let time = (now - last.time).max(0.0) as f32 + last.spare.min(latency);
+        let gap = (now - last.time).clamp(0.0, limits.max_gap.max(0.0)) as f32;
+        let time = gap + last.spare.min(latency);
         // How long going `distance` (less the slack) takes at `speed`.
         let over = |distance: f32, speed: f32| {
             let distance = (distance - slack).max(0.0);

@@ -1972,43 +1972,35 @@ fn falling_speeds_up_with_time_and_never_widens_a_walk() {
     assert!(server_position(&game, root).distance(at) < 0.01);
 }
 
-/// A character's poses after a gap (the network stalled) may cover what
-/// it could walk in that time; a pose the server refuses puts the
-/// client's character back where the server has it.
+/// The client's own character root, moved `by` in its own world (an
+/// exploit, or a walk the server never heard of).
+fn shove_own_root(client: &ClientHost, by: Vec3) {
+    let mut w = client.client().runtime().world_mut();
+    let mine =
+        rook_lua::character_root(&w.dom, w.dom.local_player().expect("player")).expect("root");
+    let cf = w.dom.cframe_property(mine, "CFrame").expect("cframe");
+    let to = CFrame::from_position(cf.position + by);
+    rook_physics::assembly::move_part(&mut w.dom, mine, to).expect("moves");
+}
+
+/// A character's poses after a gap (the network stalled) may use only
+/// `PoseLimits::max_gap` of it: one as far as it walked in 10 s is
+/// refused, the client is put back where the server has it, and walks on
+/// from there.
 #[test]
-fn a_gap_in_poses_is_walked_and_a_refused_pose_is_corrected() {
+fn a_gap_in_poses_is_corrected_and_walking_goes_on() {
     let mut game = Game::new(None).expect("sample loads");
     let mut client = join_full(&mut game, "a", "A");
     for _ in 0..10 {
         play(&mut game, "a", &mut client, Vec3::ZERO);
     }
     let (root, _) = character_parts(&game);
-    let here = server_position(&game, root);
+    let kept = server_position(&game, root);
     for _ in 0..600 {
         game.tick(STEP);
     }
-    let ahead = here + Vec3::X * 42.0;
-    game.binary(
-        "a",
-        &wire::encode_to_server(&[pose_of(root, ahead, Vec3::X * 16.0)]),
-    );
-    game.tick(STEP);
-    assert!(server_position(&game, root).distance(ahead) < 0.01);
-
-    // The client's copy jumps ahead (an exploit, or a desync): its pose
-    // is refused and the server's comes back to it.
-    for _ in 0..10 {
-        play(&mut game, "a", &mut client, Vec3::ZERO);
-    }
-    let kept = server_position(&game, root);
-    {
-        let mut w = client.client().runtime().world_mut();
-        let mine =
-            rook_lua::character_root(&w.dom, w.dom.local_player().expect("player")).expect("root");
-        let cf = w.dom.cframe_property(mine, "CFrame").expect("cframe");
-        let to = CFrame::from_position(cf.position + Vec3::X * 300.0);
-        rook_physics::assembly::move_part(&mut w.dom, mine, to).expect("moves");
-    }
+    // 10 s at its WalkSpeed of 16.
+    shove_own_root(&client, Vec3::X * 160.0);
     play(&mut game, "a", &mut client, Vec3::ZERO);
     assert!(server_position(&game, root).distance(kept) < 1.0);
     for _ in 0..3 {
@@ -2017,6 +2009,44 @@ fn a_gap_in_poses_is_walked_and_a_refused_pose_is_corrected() {
     let (mine, server) = roots(&game, 0, &client).expect("roots");
     assert!(mine.distance(server) < 1.0, "{mine} {server}");
     assert!(server.distance(kept) < 1.0, "{server} {kept}");
+    // Walking on from there is taken.
+    for _ in 0..30 {
+        play(&mut game, "a", &mut client, Vec3::X);
+    }
+    let (mine, server) = roots(&game, 0, &client).expect("roots");
+    assert!(server.x - kept.x > 10.0, "{server} {kept}");
+    assert!(mine.distance(server) < 2.0, "{mine} {server}");
+}
+
+/// However long a client was silent, a pose doesn't teleport its
+/// character.
+#[test]
+fn a_long_silence_buys_no_teleport() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let kept = server_position(&game, root);
+    for _ in 0..3600 {
+        game.tick(STEP);
+    }
+    let far = kept + Vec3::X * 1000.0;
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, far, Vec3::X * 16.0)]),
+    );
+    game.tick(STEP);
+    assert!(server_position(&game, root).distance(kept) < 1.0);
+    // What max_gap allows still goes.
+    let near = kept + Vec3::X * 40.0;
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, near, Vec3::X * 16.0)]),
+    );
+    game.tick(STEP);
+    assert!(server_position(&game, root).distance(near) < 0.01);
 }
 
 /// A script's teleport of a client's character starts the next walk

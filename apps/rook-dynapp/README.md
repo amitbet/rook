@@ -98,6 +98,7 @@ enum item in a remote value must exist):
 - a pose must name the root of an assembly the client owns, finite,
   within reach, of sane speeds, and a rotation (orthonormal, not
   mirrored). Its move must fit the server time since the last pose taken
+  (at most `PoseLimits::max_gap`, 2 s: a long silence buys no teleport)
   at its speeds, plus what's left of `PoseLimits::latency` (0.5 s), which
   bunched-up poses spend once and only time refills. A character may move
   only as its Humanoid could, each axis on its own: across at `WalkSpeed`,
