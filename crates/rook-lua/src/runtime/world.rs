@@ -323,6 +323,15 @@ pub struct World {
     pub avatars_pending: FxHashSet<InstanceId>,
     /// Players whose clients simulate their characters (a server's).
     pub client_players: FxHashSet<InstanceId>,
+    /// Of those, players whose clients simulate only their characters,
+    /// never taking loose parts near them (a viewer that can't).
+    pub no_auto_ownership: FxHashSet<InstanceId>,
+    /// Loose assemblies the engine gave to players near them, by root
+    /// part (`characters::ownership::assign_automatic`).
+    pub(crate) auto_owners:
+        FxHashMap<InstanceId, crate::api::methods::characters::ownership::AutoOwner>,
+    /// The parts of those assemblies, and their owners.
+    pub(crate) auto_by_part: FxHashMap<InstanceId, InstanceId>,
     /// What this client's server made it the owner of (a client's).
     pub owned_here: crate::OwnedHere,
     /// Picks spawns and spots on them.
@@ -402,6 +411,9 @@ impl World {
             avatars: FxHashMap::default(),
             avatars_pending: FxHashSet::default(),
             client_players: FxHashSet::default(),
+            no_auto_ownership: FxHashSet::default(),
+            auto_owners: FxHashMap::default(),
+            auto_by_part: FxHashMap::default(),
             owned_here: crate::OwnedHere::default(),
             // A fixed seed: runs repeat exactly.
             spawn_random: crate::types::random::LRandom::new(1),
@@ -472,6 +484,7 @@ impl World {
         self.avatars.remove(&id);
         self.avatars_pending.remove(&id);
         self.client_players.remove(&id);
+        self.no_auto_ownership.remove(&id);
         self.physics.forget_network_owner(id);
         self.topbar_transparency.remove(&id);
         self.interpolations.remove(&id);

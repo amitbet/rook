@@ -43,6 +43,8 @@ struct Snapshot {
     /// the assembly's (its center of mass's) and its spin.
     linear: glam::Vec3,
     angular: glam::Vec3,
+    /// Not an update but a frame without one: held still at the last.
+    held: bool,
 }
 
 #[derive(Debug, Default)]
@@ -174,6 +176,7 @@ impl Physics {
                     time,
                     linear: glam::Vec3::ZERO,
                     angular: glam::Vec3::ZERO,
+                    held: true,
                     ..last
                 });
             }
@@ -241,6 +244,7 @@ impl Physics {
             pose: pose_now,
             linear: linear_now,
             angular: angular_now,
+            held: false,
         };
         let track = self.playback.tracks.entry(h).or_insert_with(|| {
             // Played on from where it's shown.
@@ -255,9 +259,50 @@ impl Physics {
             pose,
             linear,
             angular,
+            held: false,
         });
         self.playback.received.push((h, part));
         true
+    }
+
+    /// The assembly of `root`, played back here, is this world's to
+    /// simulate now: it picks up from the newest update, where the server
+    /// last had it and as fast as it moved, rather than from the moment
+    /// shown a little behind (its parts go there before it's rebuilt).
+    /// Frames since without an update don't count: the server stops
+    /// sending one as it hands the assembly over.
+    pub(crate) fn take_up_newest(&mut self, dom: &mut Dom, props: &Props, root: InstanceId) {
+        let Some(h) = self.body_of(root) else {
+            return;
+        };
+        let (Some(body), Some(rb)) = (self.bodies.get(&h), self.world.bodies.get(h)) else {
+            return;
+        };
+        if !body.remote {
+            return;
+        }
+        let newest = (self.playback.tracks.get(&h))
+            .and_then(|t| t.iter().rev().find(|s| !s.held).or(t.back()).copied());
+        let Some(newest) = newest else {
+            return;
+        };
+        let com = newest.pose.rotation * rb.local_center_of_mass();
+        let linear = newest.linear + newest.angular.cross(com);
+        for m in &body.asm.members {
+            let cf = Value::CFrame(newest.pose * m.offset);
+            rook_dom::ignore_stale(dom.set_property(m.part, props.cframe, cf));
+            dom.load_property(
+                m.part,
+                props.linear_velocity,
+                Value::Vector3(Vector3(linear)),
+            );
+            dom.load_property(
+                m.part,
+                props.angular_velocity,
+                Value::Vector3(Vector3(newest.angular)),
+            );
+        }
+        self.playback.forget(h);
     }
 
     /// Put back what an update wrote into `part` (of the played body

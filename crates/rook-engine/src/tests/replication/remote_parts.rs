@@ -19,7 +19,8 @@ fn a_client_plays_server_parts_back_smoothly() {
         r#"local p = Instance.new("Part")
         p.Name = "Mover"
         p.Size = Vector3.new(4, 1, 4)
-        p.Position = Vector3.new(0, 50, 0)
+        -- Out of the player's reach: the server simulates it.
+        p.Position = Vector3.new(0, 150, 0)
         p.CanCollide = false
         local v = Instance.new("BodyVelocity")
         v.Velocity = Vector3.new(10, 0, 0)

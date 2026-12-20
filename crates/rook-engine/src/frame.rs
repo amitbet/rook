@@ -265,11 +265,16 @@ impl DataModel {
 
     /// Step physics and write the results into the DOM. Each side
     /// simulates what it owns (`rook_lua::authority`): a client its own
-    /// character, the server the rest, with Explosions going off first.
+    /// character and the loose parts near it, the server the rest, with
+    /// Explosions going off first.
     /// Parts that fell below Workspace.FallenPartsDestroyHeight are
     /// destroyed on the server.
     fn simulate(&mut self, dt: f64) {
         let server = self.role == Role::Server;
+        if server {
+            // Loose parts go to the players whose characters are near.
+            rook_lua::assign_automatic(&mut self.runtime.world_mut());
+        }
         let authority = rook_lua::authority(&mut self.runtime.world_mut());
         if authority == rook_physics::Authority::Only(Vec::new()) {
             // A client with no character: its world only answers queries.

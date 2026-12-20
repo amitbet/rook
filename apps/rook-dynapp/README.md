@@ -101,7 +101,11 @@ enum item in a remote value must exist):
 The client owns its character as a Rook client does (the server takes its
 poses through network ownership, walking each assembly the client moves to
 its newest pose over the tick's steps, as it does a viewer's: its
-character always, and up to 256 other assemblies at once). JSON `pose`
+character always, and up to 256 other assemblies at once). Loose parts
+near its character become its own (Rook's automatic network ownership,
+docs/behavior/physics/ownership.md), so it pushes them, and the others see
+them move; viewers take none, so the server simulates what they walk
+into. JSON `pose`
 messages are only for viewers. Viewers and full clients play in the same
 world.
 

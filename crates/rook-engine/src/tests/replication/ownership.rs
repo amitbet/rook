@@ -4,6 +4,8 @@
 
 use crate::tests::*;
 
+/// The crate is out of the player's reach (`rook_lua::AUTO_OWNERSHIP_RADIUS`),
+/// so it's the server's until a script says otherwise.
 const SETUP: &str = r#"
     local floor = Instance.new("Part")
     floor.Name = "Floor"
@@ -14,7 +16,7 @@ const SETUP: &str = r#"
     local crate = Instance.new("Part")
     crate.Name = "Crate"
     crate.Size = Vector3.new(2, 2, 2)
-    crate.Position = Vector3.new(20, 1, 20)
+    crate.Position = Vector3.new(90, 1, 20)
     crate.Parent = workspace
 "#;
 
@@ -31,7 +33,7 @@ const DRAG: &str = r#"
     mover.P = 25000
     mover.D = 1500
     mover.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-    mover.Position = Vector3.new(30, 6, 20)
+    mover.Position = Vector3.new(95, 6, 20)
     mover.Parent = workspace.Crate
 "#;
 
@@ -54,7 +56,7 @@ fn the_owner_simulates_what_it_was_given() {
     s.run_for(2.0);
     let held = position(s.server(), crate_of(s.server()));
     assert!(
-        held.distance(glam::Vec3::new(30.0, 6.0, 20.0)) < 0.5,
+        held.distance(glam::Vec3::new(95.0, 6.0, 20.0)) < 0.5,
         "the server sees the client's drag: {held}"
     );
 
@@ -82,7 +84,7 @@ fn a_client_cant_move_what_it_doesnt_own() {
     s.client(0).unwrap().run_extra_script(DRAG).unwrap();
     s.run_for(1.0);
     let at = position(s.server(), crate_of(s.server()));
-    assert!(at.distance(glam::Vec3::new(20.0, 1.0, 20.0)) < 0.1, "{at}");
+    assert!(at.distance(glam::Vec3::new(90.0, 1.0, 20.0)) < 0.1, "{at}");
 }
 
 /// The ownership API's answers and errors (measured in Studio 0.747).

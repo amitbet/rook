@@ -86,6 +86,21 @@ impl ServerHost {
         self.clients.get(client).map(|c| c.player)
     }
 
+    /// Whether client `client` may be given loose parts near its character
+    /// to simulate (automatic network ownership), as a Rook client is;
+    /// one that simulates only its character (or nothing) says no.
+    pub fn set_takes_parts(&mut self, client: usize, takes: bool) {
+        let Some(link) = self.clients.get(client) else {
+            return;
+        };
+        let mut w = self.server.runtime().world_mut();
+        if takes {
+            w.no_auto_ownership.remove(&link.player);
+        } else {
+            w.no_auto_ownership.insert(link.player);
+        }
+    }
+
     /// Whether client `client` can see server instance `id` (it and its
     /// ancestors replicate to it): what it may name in what it sends.
     pub fn sees(&self, client: usize, id: InstanceId) -> bool {

@@ -1,6 +1,7 @@
 //! Server and clients together: the session's messages, parts the server
 //! simulates and tweens clients play.
 
+mod auto_ownership;
 mod client_tweens;
 mod ownership;
 mod remote_parts;
