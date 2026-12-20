@@ -110,6 +110,20 @@ impl ServerHost {
         link.source.sees(&self.server.runtime().world().dom, id)
     }
 
+    /// Send client `client` the pose of `part`'s assembly as the server has
+    /// it with its next updates, though it sent that pose itself: a host
+    /// that refused the client's newer poses of the assembly puts it back
+    /// where the server keeps it.
+    pub fn resend_pose(&mut self, client: usize, part: InstanceId) {
+        let root = {
+            let w = self.server.runtime().world();
+            w.physics.root_of(part).unwrap_or(part)
+        };
+        if let Some(link) = self.clients.get_mut(client) {
+            link.source.resend_pose(root);
+        }
+    }
+
     /// A player joins: the server gets a Player (with an empty Backpack and
     /// PlayerGui) and fires PlayerAdded. Returns the client's index and
     /// what it starts with. With `Players.CharacterAutoLoads` the
@@ -591,7 +605,9 @@ impl ServerHost {
 
     /// Take client `index`'s simulation of its character: the assembly of
     /// `part` moves there, as a script's move would, if its player's client
-    /// owns it. One the server anchored is the server's: a pose the client
+    /// owns it and `part` is the assembly's root (what a client poses): a
+    /// pose of another member would move the root by that member's offset.
+    /// One the server anchored is the server's: a pose the client
     /// sent before it heard so would undo the server's moves. Other clients see the move; the sender isn't sent its own
     /// move back (its later changes by the server's scripts do reach it).
     /// Physics writes fire no Changed signals, and neither does this.
@@ -604,7 +620,8 @@ impl ServerHost {
         [linear, angular]: [glam::Vec3; 2],
     ) {
         let mut w = self.server.runtime().world_mut();
-        if rook_lua::network_owner(&mut w, part) != Some(player) {
+        let root = rook_physics::assembly::Assembly::of(&w.dom, part).map(|a| a.root());
+        if root != Some(part) || rook_lua::network_owner(&mut w, part) != Some(player) {
             return;
         }
         let start = w.dom.journal().end();

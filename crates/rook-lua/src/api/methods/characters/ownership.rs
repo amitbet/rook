@@ -9,6 +9,7 @@ use mlua::Lua;
 use rook_dom::InstanceId;
 use rook_physics::Authority;
 use rook_physics::assembly::Assembly;
+use rook_types::CFrame;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::api::methods::ret_instance;
@@ -210,12 +211,7 @@ fn pick(
     if (asm.members.iter()).any(|m| manual.contains(&m.part) || in_humanoid_model(w, m.part)) {
         return None;
     }
-    let distance = |at: glam::Vec3| {
-        (asm.members.iter())
-            .map(|m| (root_cf * m.offset).position.distance_squared(at))
-            .fold(f32::INFINITY, f32::min)
-            .sqrt()
-    };
+    let distance = |at: glam::Vec3| nearest_member(asm, root_cf, at);
     let (p, d) = (candidates.iter())
         .filter(|&&(_, at)| near(at))
         .map(|&(p, at)| (p, distance(at)))
@@ -247,6 +243,27 @@ fn pick(
         kept,
         distance,
     })
+}
+
+/// How far `at` is from the nearest member of `asm`, its root at
+/// `root_cf`: the distance automatic ownership goes by.
+fn nearest_member(asm: &Assembly, root_cf: CFrame, at: glam::Vec3) -> f32 {
+    (asm.members.iter())
+        .map(|m| (root_cf * m.offset).position.distance_squared(at))
+        .fold(f32::INFINITY, f32::min)
+        .sqrt()
+}
+
+/// How far `at` is from the assembly whose root is `root`, were the root
+/// at `root_cf`, as automatic ownership measures it (to the nearest
+/// member); `None` when `root` roots no loose assembly.
+pub fn assembly_distance(
+    w: &World,
+    root: InstanceId,
+    root_cf: CFrame,
+    at: glam::Vec3,
+) -> Option<f32> {
+    Some(nearest_member(w.physics.loose_assembly(root)?, root_cf, at))
 }
 
 /// Take `part`'s assembly back from the player the engine gave it to, for

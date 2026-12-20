@@ -328,3 +328,36 @@ fn a_late_pose_doesnt_move_an_anchored_character() {
     );
     assert_eq!(position(host.server(), root).y, -100.0);
 }
+
+/// A client poses an assembly by its root (`ClientHost::owned_poses`): a
+/// pose naming another member, the Head, would move the root by that
+/// member's offset, and the server doesn't take it.
+#[test]
+fn a_pose_of_a_member_other_than_the_root_is_ignored() {
+    use crate::session::host::{ServerHost, ToServer};
+    let mut server = Server::new(&Options::default()).unwrap();
+    use_r6(&server);
+    server.start();
+    let mut host = ServerHost::new(server);
+    let (index, _) = host.join("A", 1).unwrap();
+    for _ in 0..10 {
+        host.step();
+    }
+    let (character, root) = character(host.server(), "A");
+    let head = {
+        let w = host.server().runtime().world();
+        w.dom.find_first_child(character, "Head", false).unwrap()
+    };
+    let before = position(host.server(), root);
+    let far = rook_types::CFrame::from_position(before + glam::Vec3::X * 10_000.0);
+    let pose = |part| ToServer::Pose {
+        part,
+        cframe: far,
+        linear: glam::Vec3::ZERO,
+        angular: glam::Vec3::ZERO,
+    };
+    host.deliver(index, pose(head));
+    assert_eq!(position(host.server(), root), before);
+    host.deliver(index, pose(root));
+    assert_eq!(position(host.server(), root), far.position);
+}

@@ -40,6 +40,12 @@ const MAX_POSE_SPEED: f32 = 1e4;
 /// Parts besides its character one client's poses move at once (what
 /// scripts made it the owner of), each walked to over a tick's steps.
 const MAX_WALKS: usize = 256;
+
+/// How far from where the walk of a client's poses last put an assembly
+/// the server must have it for the server to have moved it (a script's
+/// teleport), in studs.
+const SERVER_MOVE: f32 = 1.0;
+
 /// How much farther than a ClickDetector's or ProximityPrompt's
 /// `MaxActivationDistance` a full client may reach: where the server has
 /// its character trails the client by the network's delay.
@@ -101,27 +107,30 @@ struct Client {
     full: bool,
 }
 
-/// A part a client moves: its newest pose not yet walked to, and where the
-/// last one put it.
+/// An assembly a client moves (by its root): its newest pose not yet
+/// walked to, where the walk to it started, and where the walk last put
+/// it.
 #[derive(Debug, Clone, Copy)]
 struct Walk {
     part: InstanceId,
     pending: Option<Pose>,
+    from: Option<CFrame>,
     shown: Option<CFrame>,
     /// The last pose taken, to judge the next by.
     motion: Option<Motion>,
 }
 
-/// Where a client's last accepted pose put a part, when (server time), how
-/// fast it said it moved, and how much farther it may go than the time
-/// since allows (a token bucket: poses that arrive bunched up spend it,
-/// time refills it, up to [`PoseLimits::latency`]'s worth).
+/// Where a client's last accepted pose put an assembly, when (server
+/// time), and how fast it said it moved; and how much more time than has
+/// passed since its moves may take (`spare`, a token bucket of seconds:
+/// poses arriving bunched up spend it, only server time refills it, up to
+/// [`PoseLimits::latency`]).
 #[derive(Debug, Clone, Copy)]
 struct Motion {
     at: Vec3,
     time: f64,
     linear: Vec3,
-    credit: f32,
+    spare: f32,
 }
 
 /// How a client's poses may move what it simulates, in the server's time.
@@ -130,9 +139,11 @@ struct Motion {
 #[derive(Debug, Clone, Copy)]
 pub struct PoseLimits {
     /// How much earlier or bunched up than the server's clock poses may
-    /// arrive (network jitter), in seconds.
+    /// arrive (network jitter), in seconds: moves may take that much more
+    /// time than has passed, once, until time gives it back.
     pub latency: f64,
-    /// How far past what its speed allows a part may go, in studs.
+    /// How far past what its speed allows a part may go from where the
+    /// server has it (not from a pose taken), in studs.
     pub displacement_slack: f32,
     /// Fastest a loose part the client was given may move, in studs/s,
     /// and spin, in radians/s.
@@ -168,13 +179,14 @@ impl Default for PoseLimits {
 #[derive(Debug, Clone, Copy)]
 enum Posed {
     /// The client's character, moving as its Humanoid allows (`walk` and
-    /// `jump` the speeds it may reach on its own), or seated in something
-    /// that moves it (`None`, limited as a loose part).
+    /// `jump` the speeds it may reach on its own), or joined to something
+    /// that moves it, a seat's vehicle (`None`, limited as a loose part).
     Character(Option<(f32, f32)>),
-    /// A loose part the engine gave the client, whose character is at
-    /// `owner`.
+    /// A loose assembly the engine gave the client (or a loose piece of
+    /// its character), whose character is at `owner`.
     Given { owner: Vec3 },
-    /// What a script made the client the owner of: the script trusts it.
+    /// What a script made the client the owner of with SetNetworkOwner:
+    /// the script trusts it.
     Set,
 }
 
@@ -429,21 +441,39 @@ impl Game {
     /// Move each viewer's root `alpha` of the way from where it was shown to
     /// its newest pose, before a step: a tick's poses are spread over its
     /// steps, so the server's copy walks (and pushes what it meets) at the
-    /// viewer's pace instead of jumping once a tick.
+    /// viewer's pace instead of jumping once a tick. One the server moved
+    /// since the walk last did (a script's teleport) stays there: the
+    /// pose was sent before the client heard.
     fn walk(&mut self, alpha: f32) {
         for index in 0..self.clients.len() {
             for w in 0..self.clients[index].walks.len() {
-                let walk = &mut self.clients[index].walks[w];
-                let Some(pose) = walk.pending else {
+                let Walk {
+                    part,
+                    pending: Some(pose),
+                    from,
+                    shown,
+                    ..
+                } = self.clients[index].walks[w]
+                else {
                     continue;
                 };
-                let cframe = match walk.shown {
+                if let Some(shown) = shown
+                    && self.server_moved(part, shown)
+                {
+                    let walk = &mut self.clients[index].walks[w];
+                    walk.pending = None;
+                    walk.shown = None;
+                    walk.motion = None;
+                    continue;
+                }
+                let cframe = match from {
                     Some(from) if alpha < 1.0 => from.lerp(pose.cframe, alpha),
                     _ => pose.cframe,
                 };
+                let walk = &mut self.clients[index].walks[w];
+                walk.shown = Some(cframe);
                 if alpha >= 1.0 {
                     walk.pending = None;
-                    walk.shown = Some(pose.cframe);
                 }
                 self.host.deliver(
                     index,
@@ -458,10 +488,20 @@ impl Game {
         }
     }
 
-    /// Take a client's newest pose of a part, to walk to over the next
-    /// tick's steps: one per part, however many came since the last. Its
-    /// character always has room; other parts take what's left, a new one
-    /// in place of one it no longer moves.
+    /// Whether the server has `part` somewhere other than `shown`, where a
+    /// walk last put it.
+    fn server_moved(&self, part: InstanceId, shown: CFrame) -> bool {
+        let dom = &self.host.server().runtime().world().dom;
+        (dom.cframe_property(part, "CFrame"))
+            .is_none_or(|cf| cf.position.distance(shown.position) >= SERVER_MOVE)
+    }
+
+    /// Take a client's newest pose of an assembly, to walk to over the
+    /// next tick's steps: one per assembly, however many came since the
+    /// last. Its character always has room; other assemblies take what's
+    /// left, a new one in place of one it no longer moves. A pose the
+    /// server doesn't believe is dropped, and the client is sent where
+    /// the server keeps the assembly, to simulate on from there.
     fn take_pose(&mut self, index: usize, pose: Pose) {
         let character = {
             let dom = &self.host.server().runtime().world().dom;
@@ -480,12 +520,24 @@ impl Game {
             {
                 self.clients[index].walks.remove(i);
             }
+            drop(w);
+            self.host.resend_pose(index, pose.part);
             return;
+        };
+        // A new walk starts where the server has the assembly now.
+        let here = {
+            let dom = &self.host.server().runtime().world().dom;
+            dom.cframe_property(pose.part, "CFrame")
         };
         let walks = &mut self.clients[index].walks;
         if let Some(i) = at {
-            walks[i].pending = Some(pose);
-            walks[i].motion = Some(motion);
+            let walk = &mut walks[i];
+            if walk.pending.is_none() {
+                walk.from = here;
+                walk.shown = here;
+            }
+            walk.pending = Some(pose);
+            walk.motion = Some(motion);
             return;
         }
         let others = walks.iter().filter(|w| Some(w.part) != character).count();
@@ -501,28 +553,40 @@ impl Game {
         walks.push(Walk {
             part: pose.part,
             pending: Some(pose),
-            shown: None,
+            from: here,
+            shown: here,
             motion: Some(motion),
         });
     }
 
-    /// What client `index`'s pose of a part becomes, if the server believes
-    /// it: within the speeds it may move at ([`Posed`], [`PoseLimits`]),
-    /// no farther from where the last pose (or the server) put it than
-    /// those speeds go in the time since, and a part the engine gave the
-    /// client near its character.
+    /// What client `index`'s pose of an assembly becomes, if the server
+    /// believes it: within the speeds it may move at ([`Posed`],
+    /// [`PoseLimits`]), no farther from where the last pose (or the
+    /// server) put it than those speeds go in the time since, and one the
+    /// engine gave the client near its character.
+    ///
+    /// The time a pose's move takes at those speeds (each axis of a
+    /// character's on its own: walking, jumping, falling from the speed it
+    /// fell at under gravity) comes out of the server time since the last
+    /// pose taken, plus what's spare of [`PoseLimits::latency`]: early or
+    /// bunched-up poses spend that once, and only time gives it back.
     fn plausible(&self, index: usize, pose: &Pose, walk: Option<&Walk>) -> Option<Motion> {
         let limits = self.pose_limits;
+        let latency = limits.latency as f32;
         let now = self.host.server().now();
         let posed = self.posed(index, pose.part)?;
         let (v, spin) = (pose.linear, pose.angular.length());
         let to = pose.cframe.position;
-        let (here, moving) = {
+        let (here, moving, gravity) = {
             let dom = &self.host.server().runtime().world().dom;
+            let gravity = (dom.find_service("Workspace"))
+                .and_then(|ws| dom.float_property(ws, "Gravity"))
+                .unwrap_or(196.2);
             (
                 dom.cframe_property(pose.part, "CFrame")?.position,
                 dom.vector3_property(pose.part, "AssemblyLinearVelocity")
                     .unwrap_or_default(),
+                gravity.max(0.0),
             )
         };
         // Judged from the last pose taken, unless the server has put the
@@ -531,89 +595,115 @@ impl Game {
             at: here,
             time: now,
             linear: moving,
-            credit: f32::INFINITY,
+            spare: latency,
         };
         let last = walk
             .and_then(|w| Some((w, w.motion?)))
-            .filter(|(w, m)| w.pending.is_some() || m.at.distance(here) < 1.0)
-            .map_or(fresh, |(_, m)| m);
-        let dt = (now - last.time).max(0.0);
-        let gravity = {
-            let dom = &self.host.server().runtime().world().dom;
-            dom.find_service("Workspace")
-                .and_then(|ws| dom.float_property(ws, "Gravity"))
-                .unwrap_or(196.2)
+            .filter(|(w, m)| w.pending.is_some() || m.at.distance(here) < SERVER_MOVE)
+            .map(|(_, m)| m);
+        // A move from where the server has it may be off by the slack
+        // (the client's copy trailing the server's); one from the last
+        // pose taken, by nothing: each pose would otherwise go that much
+        // farther.
+        let slack = if last.is_some() {
+            0.0
+        } else {
+            limits.displacement_slack
         };
-        let rate = match posed {
+        let last = last.unwrap_or(fresh);
+        let time = (now - last.time).max(0.0) as f32 + last.spare.min(latency);
+        // How long going `distance` (less the slack) takes at `speed`.
+        let over = |distance: f32, speed: f32| {
+            let distance = (distance - slack).max(0.0);
+            if distance == 0.0 {
+                0.0
+            } else if speed > 0.0 {
+                distance / speed
+            } else {
+                f32::INFINITY
+            }
+        };
+        let needed = match posed {
             Posed::Character(Some((walk_speed, jump))) => {
                 let k = limits.character_factor;
                 let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).length();
-                let walk_limit = (walk_speed * k + limits.character_slack).max(flat(last.linear));
+                let across = (walk_speed * k + limits.character_slack).max(flat(last.linear));
                 let up = (jump * k + limits.character_slack).max(last.linear.y);
-                let falling = (-last.linear.y).max(0.0)
-                    + gravity * (dt + limits.latency) as f32 * k
-                    + limits.character_slack;
-                let ok = flat(v) <= walk_limit
-                    && v.y <= up
-                    && -v.y <= falling
-                    && spin <= limits.character_max_angular;
-                if !ok {
+                if flat(v) > across || v.y > up || spin > limits.character_max_angular {
                     return None;
                 }
-                walk_limit.max(v.length()).max(last.linear.length()) + limits.character_slack
+                // Falling, it speeds up under gravity from how fast it
+                // last fell: the time that takes, and to drop that far.
+                let pull = gravity * k;
+                let falling = (-last.linear.y).max(0.0) + limits.character_slack;
+                let speeding = ((-v.y - falling).max(0.0) / pull).max(0.0);
+                let d = to - last.at;
+                let drop = (-d.y - slack).max(0.0);
+                let dropping = if drop == 0.0 {
+                    0.0
+                } else if pull > 0.0 {
+                    ((falling * falling + 2.0 * pull * drop).sqrt() - falling) / pull
+                } else {
+                    drop / falling
+                };
+                over(flat(d), across)
+                    .max(over(d.y.max(0.0), up))
+                    .max(dropping)
+                    .max(speeding)
             }
             Posed::Character(None) | Posed::Given { .. } => {
-                let ok = v.length() <= limits.auto_max_speed && spin <= limits.auto_max_angular;
-                let near = match posed {
-                    Posed::Given { owner } => {
-                        to.distance(owner) <= rook_lua::AUTO_RELEASE_RADIUS + limits.reach_slack
-                    }
-                    _ => true,
-                };
-                if !ok || !near {
+                if v.length() > limits.auto_max_speed || spin > limits.auto_max_angular {
                     return None;
                 }
-                limits.auto_max_speed
+                if let Posed::Given { owner } = posed {
+                    let w = self.host.server().runtime().world();
+                    let reach = rook_lua::assembly_distance(&w, pose.part, pose.cframe, owner)
+                        .unwrap_or_else(|| to.distance(owner));
+                    if reach > rook_lua::AUTO_RELEASE_RADIUS + limits.reach_slack {
+                        return None;
+                    }
+                }
+                over(to.distance(last.at), limits.auto_max_speed)
             }
-            Posed::Set => {
-                return Some(Motion {
-                    at: to,
-                    time: now,
-                    linear: v,
-                    credit: 0.0,
-                });
-            }
+            Posed::Set => 0.0,
         };
-        let most = rate * limits.latency as f32 + limits.displacement_slack;
-        let credit = (last.credit.min(most) + rate * dt as f32).min(most);
-        let moved = to.distance(last.at);
-        if moved > credit {
-            return None;
-        }
-        Some(Motion {
+        (needed <= time).then_some(Motion {
             at: to,
             time: now,
             linear: v,
-            credit: credit - moved,
+            spare: (time - needed).min(latency),
         })
     }
 
-    /// What `part` is to client `index`, as its poses go; `None` for what
-    /// it doesn't simulate.
+    /// What client `index`'s pose of `part` moves, as its poses go; `None`
+    /// for what it doesn't simulate. A client poses an assembly by its
+    /// root: a pose of another member is refused, as it would move the
+    /// root by that member's offset.
     fn posed(&self, index: usize, part: InstanceId) -> Option<Posed> {
         let player = self.clients[index].player;
-        let mut w = self.host.server().runtime().world_mut();
+        let mut guard = self.host.server().runtime().world_mut();
+        let w = &mut *guard;
+        let asm = rook_physics::assembly::Assembly::of(&w.dom, part)?;
+        if asm.root() != part || asm.anchored {
+            return None;
+        }
         let dom = &w.dom;
-        if rook_lua::character_root(dom, player) == Some(part) {
-            let character = dom.ref_property(player, "Character")?;
-            let Some(humanoid) = dom.find_first_child_of_class(character, "Humanoid") else {
+        let character = dom.ref_property(player, "Character");
+        let root = rook_lua::character_root(dom, player);
+        if let Some(character) = character
+            && let Some(root) = root
+            && asm.members.iter().any(|m| m.part == root)
+        {
+            let humanoid = dom.find_first_child_of_class(character, "Humanoid");
+            let seated = humanoid.is_some_and(|h| {
+                dom.bool_property(h, "Sit") == Some(true)
+                    || dom.ref_property(h, "SeatPart").is_some()
+            });
+            // Joined to what carries it (a seat's vehicle), or without a
+            // Humanoid to say how it moves: limited as a loose part.
+            let Some(humanoid) = humanoid.filter(|_| !seated && root == part) else {
                 return Some(Posed::Character(None));
             };
-            let seated = dom.bool_property(humanoid, "Sit") == Some(true)
-                || dom.ref_property(humanoid, "SeatPart").is_some();
-            if seated {
-                return Some(Posed::Character(None));
-            }
             let walk = dom.float_property(humanoid, "WalkSpeed").unwrap_or(16.0);
             let gravity = (dom.find_service("Workspace"))
                 .and_then(|ws| dom.float_property(ws, "Gravity"))
@@ -626,12 +716,18 @@ impl Game {
             };
             return Some(Posed::Character(Some((walk.max(0.0), jump.max(0.0)))));
         }
-        if rook_lua::automatic_owner(&mut w, part) == Some(player) {
-            drop(w);
-            let owner = self.character_position(index)?;
-            return Some(Posed::Given { owner });
+        // Only a script's SetNetworkOwner is trusted outright.
+        if w.physics.network_setting(&w.dom, part) == Some(Some(player)) {
+            return Some(Posed::Set);
         }
-        (rook_lua::network_owner(&mut w, part) == Some(player)).then_some(Posed::Set)
+        let given = rook_lua::automatic_owner(w, part) == Some(player)
+            || rook_lua::network_owner(w, part) == Some(player);
+        drop(guard);
+        if !given {
+            return None;
+        }
+        let owner = self.character_position(index)?;
+        Some(Posed::Given { owner })
     }
 
     /// How an input viewer wants its character to move: `move` is a world

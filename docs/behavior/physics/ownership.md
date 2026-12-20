@@ -138,7 +138,9 @@ The API (Studio 0.747, 2026-11-15):
   differently while a character turned, and that second write went back
   to the client a frame stale, snapping its walk back about every other
   frame.
-- A pose is taken only from the client that owns the assembly, and not
+- A pose is taken only from the client that owns the assembly, only of
+  the assembly's root (what a client sends; another member's would move
+  the root by that member's offset), and not
   while the server has it anchored (an anchored assembly has no owner).
   A pose sent just before the client heard of the anchoring would
   otherwise land after the server's moves and undo them: a lift that
