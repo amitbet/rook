@@ -102,9 +102,11 @@ enum item in a remote value must exist):
   at its speeds, plus what's left of `PoseLimits::latency` (0.5 s), which
   bunched-up poses spend once and only time refills. A character may move
   only as its Humanoid could, each axis on its own: across at `WalkSpeed`,
-  up at its jump (each times 1.5 plus 16 studs/s), down from how fast it
-  last fell under 1.5 times gravity; joined to what carries it (seated),
-  as a loose part. A loose assembly the engine gave the client moves at
+  up at its jump (each times 1.5 plus 16 studs/s), or a faster speed it
+  had (off a moving seat) as it falls off (`coast_decay`, 50 studs/s²);
+  down, and to a faster fall speed, only as 1.5 times gravity takes from
+  how fast it last went, paid in time. Joined to what carries it
+  (seated), it's posed by that assembly's root, as a loose part. A loose assembly the engine gave the client moves at
   most 500 studs/s and 60 rad/s, its nearest member within 100 studs of
   its character (measured as ownership is assigned). Only a script's
   SetNetworkOwner makes the client's poses trusted outright. A pose past
