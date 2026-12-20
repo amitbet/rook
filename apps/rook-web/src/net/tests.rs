@@ -486,4 +486,47 @@ fn a_backlog_is_applied_over_several_pumps() {
     }
     assert_eq!(pumps, 3);
     assert_eq!(link.traffic.down, 5 << 20);
+
+    // Messages that don't divide the bound evenly: a call stops before
+    // the one that would pass it.
+    let line = "x".repeat(900 << 10);
+    for _ in 0..5 {
+        inbound.borrow_mut().deliver(Message::Text(line.clone()));
+    }
+    let before = inbound.borrow().bytes();
+    link.pump(0.0, &mut inbox);
+    assert_eq!(before - inbound.borrow().bytes(), 2 * (900 << 10));
+    while !inbound.borrow().is_empty() {
+        link.pump(0.0, &mut inbox);
+    }
+
+    // One larger than the bound goes alone.
+    inbound
+        .borrow_mut()
+        .deliver(Message::Text("x".repeat(PUMP_BYTES + 1)));
+    inbound.borrow_mut().deliver(Message::Text("y".into()));
+    link.pump(0.0, &mut inbox);
+    assert_eq!(inbound.borrow().len(), 1);
+}
+
+/// What queued while joining, under the larger allowance, counts against
+/// the steady cap as soon as the session joins: over it, it fails then.
+#[test]
+fn the_steady_cap_applies_once_joined() {
+    let mut queue = Queue::default();
+    let piece = wire::MAX_PIECE;
+    for _ in 0..MAX_QUEUED_BYTES / piece + 2 {
+        assert_eq!(
+            queue.deliver(Message::Binary(vec![0; piece])),
+            Arrived::Kept
+        );
+    }
+    assert!(queue.bytes() > MAX_QUEUED_BYTES);
+    assert_eq!(queue.joined(), Arrived::Failed);
+    assert_eq!(drain(&mut queue), [closed(POLICY, FELL_BEHIND)]);
+
+    let mut queue = Queue::default();
+    queue.deliver(Message::Binary(vec![0; MAX_QUEUED_BYTES]));
+    assert_eq!(queue.joined(), Arrived::Kept, "at the cap still fits");
+    assert_eq!(queue.deliver(Message::Binary(vec![0])), Arrived::Failed);
 }

@@ -169,9 +169,24 @@ impl Queue {
         self.bytes
     }
 
-    /// The session joined: from now on the steady cap applies.
-    pub fn joined(&mut self) {
+    /// The session joined: the steady cap applies from now on, to what
+    /// is queued already too (what arrived while joining under the larger
+    /// allowance): over it, the session fails as a full queue does.
+    pub fn joined(&mut self) -> Arrived {
         self.max_bytes = MAX_QUEUED_BYTES;
+        if self.closed || (self.bytes <= self.max_bytes && self.slots.len() <= MAX_QUEUED_MESSAGES)
+        {
+            return Arrived::Kept;
+        }
+        self.fail(POLICY, FELL_BEHIND)
+    }
+
+    /// The size of the oldest message, if it has been read.
+    pub fn front_bytes(&self) -> Option<usize> {
+        match self.slots.front() {
+            Some(Slot::Ready(message)) => Some(message.bytes()),
+            _ => None,
+        }
     }
 
     /// The oldest message, if it has been read.
@@ -470,6 +485,8 @@ impl Joining {
                             )));
                         }
                     };
+                    // Over the steady cap, the queue now ends with the
+                    // close that joins again, which the link reads first.
                     self.inbound.borrow_mut().joined();
                     let link = WireLink {
                         inbound: self.inbound,
@@ -543,15 +560,23 @@ impl Link for WireLink {
     /// keeps its own clock, and the client steps by the page's.
     fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>) {
         self.unsent += dt;
-        // At most [`PUMP_BYTES`] a call: a backlog is applied over a few
-        // frames, and one too long to catch up on fails the session as it
-        // arrives ([`Queue`]).
+        // At most [`PUMP_BYTES`] a call (or one larger message alone): a
+        // backlog is applied over a few frames, and one too long to catch
+        // up on fails the session as it arrives ([`Queue`]).
         let mut applied = 0;
-        while applied < PUMP_BYTES {
+        loop {
+            // Stop before the message that would take this call past the
+            // bound; one larger than it is applied alone.
+            let Some(next) = self.inbound.borrow().front_bytes() else {
+                return;
+            };
+            if applied > 0 && applied + next > PUMP_BYTES {
+                return;
+            }
             let Some(message) = self.inbound.borrow_mut().pop_front() else {
                 return;
             };
-            applied += message.bytes().max(1);
+            applied += next.max(1);
             match message {
                 Message::Text(text) => {
                     self.traffic.down += text.len() as u64;
