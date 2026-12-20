@@ -14,9 +14,12 @@ ships no place file.
 
 - **One thread.** Each `requestAnimationFrame` applies the input queued
   since the last frame, steps the game, updates the scene and draws it.
-  The local server steps at a fixed 60 Hz inside the link (at most four
-  steps a frame); the client steps once per drawn frame by the frame's
-  time, as rook-client's live Play mode does. Natively the server, the
+  The local server steps at a fixed 60 Hz inside the link; the client
+  steps once per drawn frame by the frame's time, as rook-client's live
+  Play mode does. Both take the same frame time, capped at 0.1 s (a
+  hidden tab, a long frame), and the server keeps the part of a step
+  left over, so the two clocks don't drift apart under load. A remote
+  link would pace itself by what arrives instead. Natively the server, the
   renderer and the content loader have threads; here they run inline
   (see "Later" for where workers fit).
 - **The `Link` seam** (`src/link.rs`). The client side (`src/play.rs`)
@@ -43,13 +46,41 @@ ships no place file.
   to walk, Space to jump, right mouse drag or the arrow keys to turn, the
   wheel to zoom. Holding the right button sets `MouseBehavior`, which the
   page follows with pointer lock and sends the mouse's movement as
-  `Delta`, as the native window does.
+  `Delta`, as the native window does. The browser can take the lock
+  away (Escape) or refuse it; the page follows `pointerlockchange` and
+  asks again on the next press. A HUD (`RookHud`) shows text, and Space
+  also plays a chime.
+- **Input the page stops hearing** is let go: keys and buttons held when
+  the canvas or the window loses focus, or the tab is hidden, are
+  released, and a button let go outside the canvas comes from the window
+  (`src/input.rs`, tested natively). The wheel's pixel, line and page
+  units all come out as notches.
 - **Content.** Rook's built-in knowledge only (`ProviderKind::Defaults`),
   every web domain off: nothing reaches Roblox and nothing Roblox owns is
-  embedded. Characters are Rook's R6 bodies. What Roblox's install would
-  give (sky images, the face decal, material textures, GUI fonts) is
-  missing: the sky draws Rook's own, parts their flat look, and GUI text
-  draws nothing (rook-gui reads fonts from the install).
+  embedded. Characters are Rook's R6 bodies. GUI text draws with
+  **Source Sans 3** (SIL OFL, `resources/fonts/`, license beside it):
+  Rook's own files (`rook_content::resolver::own_files`) answer the
+  Defaults provider's `rbxasset://fonts/...` lookups that no install
+  does. The page fetches the fonts beside the module rather than
+  embedding them (0.9 MB, and the browser caches them apart); the
+  native player embeds them (`own-fonts`) as its fallback without an
+  install. What else Roblox's install would give (sky images, the face
+  decal, material textures) is missing, reported in one warning: the
+  sky draws Rook's own, parts their flat look.
+- **Audio.** rook-audio's output through cpal's WebAudio host
+  (`rook-audio/web`). The browser starts audio suspended until the
+  player interacts, so the first key or mouse press resumes it (and a
+  device opened later starts resumed). Sounds load in the background
+  (`wait_for_sounds` off), keeping each frame within the loader's
+  budget; one large decode still runs to its end in the frame it starts.
+- **Drawing.** The canvas is `bgra8unorm` (WebGPU offers no sRGB canvas
+  format); the frame draws through its sRGB view, so colors encode as
+  natively. A canvas shown larger than the GPU's largest texture is
+  drawn smaller and stretched, with mouse positions scaled to match. A
+  lost device (a GPU reset, or `rook.lose_device()`) or a surface with
+  no image for 120 frames is made again, up to three times in a row,
+  the scene sent afresh while the game keeps its state; then the page
+  says it stopped (`rook.status()`, shown over the game).
 - **Platform** (`src/platform.rs`): serial workers, no threads, files in
   memory, an offline network, a page-local clipboard, no credentials.
 
@@ -64,13 +95,15 @@ has the default):
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.129
 brew install binaryen
-apps/rook-web/build.sh            # into apps/rook-web/dist
+apps/rook-web/build.sh            # into apps/rook-web/dist (or a folder given)
 cd apps/rook-web/dist && python3 -m http.server 8765
 # open http://localhost:8765/  (?stats shows frame times)
 ```
 
-`dist/` is self-contained (index.html, main.js, the wasm-bindgen glue
-and the module): any static host serves it. WebGPU needs a secure
+`dist/` is self-contained (index.html, main.js, the wasm-bindgen glue,
+the module and `fonts/`): any static host serves it. build.sh builds in
+a temporary folder and replaces only the files it builds; it refuses a
+non-empty folder it didn't build (one it built holds `.rook-web-dist`). WebGPU needs a secure
 context (https, or localhost) and a browser with WebGPU and WebAssembly
 exception handling (exnref): current Chrome, Edge, Firefox or Safari.
 
@@ -102,20 +135,50 @@ and `panic = "abort"`, with SIMD128, bulk memory, non-trapping float
 conversions and sign extension on for Rust and C alike; `wasm-opt -O3`
 then runs with those features and exception handling enabled.
 
+Measured in headless Chrome on an M-series Mac (sample world, walking
+and turning; frame work is CPU time per frame, two runs each; Luau is a
+2M-iteration vector loop plus 200k CFrame products):
+
+| Build | Module (brotli) | Frame work avg | Luau loop |
+| --- | --- | --- | --- |
+| `-O3`, SIMD (shipped) | 15.26 MB (3.69 MB) | 0.54 / 0.71 ms | 408 / 405 ms |
+| `-O3`, no SIMD (`ROOK_WEB_SIMD=0`) | 15.22 MB (3.71 MB) | 0.63 / 0.86 ms | 411 / 416 ms |
+| `-Os`, SIMD | 15.20 MB (3.69 MB) | 0.70 / 0.87 ms | 508 / 406 ms |
+| no wasm-opt (`OPT=0`) | 19.46 MB (3.84 MB) | 0.72 / 0.95 ms | 482 / 484 ms |
+
+`-O4` aborts wasm-opt 134 on this module. SIMD trims frame work a
+little (near these runs' noise) and doesn't change Luau; wasm-opt
+is worth about 15% on Luau and 4 MB raw. The page also skips the
+renderer's per-stage timings (each clock read crosses into JavaScript)
+and its depth format is chosen once at setup.
+
 ## Changes outside this crate
 
 - `rook-platform`: `time` (`Instant`, `SystemTime`), web-time's clocks,
   which are std's own types except in a browser, where std's `now`
-  panics. The portable crates use it; clippy.toml bans std's `now`.
+  panics. The portable crates use it. (clippy can't ban std's `now`
+  instead: natively the re-export is the same function.)
 - `rook-render`: `WindowSurface::create` and the adapter request are
   async (a browser hands out its device later); native callers block on
   them as before. WebGPU (with `fragile-send-sync-non-atomic-wasm`, so the
   renderer keeps its Send bounds on the one-threaded page) on the browser
   target; no pollster there.
 - `rook-content`: the loader fetches and decodes in `Loader::poll` (4 ms
-  a call) when no thread can start, and decoding runs inline.
-- `rook-engine`: console output is written as it's printed when there's
-  no output thread; log times go through the platform's clock.
+  a call) when threads aren't supported, and decoding runs inline (a
+  native thread that fails to start is still an error). Rook's own files
+  (`resolver::own_files`: fonts, and what an app adds) answer Defaults
+  lookups no install does; a missing install is `not-installed`, summed
+  up in one warning rather than one per file.
+- `rook-gui`: test of text drawn with Rook's own fonts.
+- `rook-audio`: `web` (cpal's WebAudio host), `Output::resume`, and
+  `Output::heard` (frames played, last peak) to check sound goes out.
+- `rook-engine`: console output is written as it's printed when threads
+  aren't supported; log times go through the platform's clock.
+- `rook-render`: the frame draws through an sRGB view of a non-sRGB
+  surface format; `WindowSurface::broken` (device lost, or no image for
+  120 frames), `max_size`, `lose_device`; per-stage timing can be
+  turned off; the depth format is cached. Also fixed: image table growth
+  rebuilt its pipelines for the surface's format instead of the frame's.
 - `vendor/mlua`: the heap dump is left out on every WebAssembly target.
 
 ## Later
@@ -123,7 +186,6 @@ then runs with those features and exception handling enabled.
 - Web Workers with SharedArrayBuffer (needs cross-origin isolation): the
   server behind the `Link` seam, the content loader's decoding, Rapier's
   pool, and drawing from a worker's OffscreenCanvas.
-- Audio: rook-audio's output is cpal's, which has a WebAudio backend;
-  the page doesn't open one yet (sounds play silently).
-- Fonts for GUI text (an open font shipped with the page), a `fetch`
-  network for HttpService and assets, and the system clipboard.
+- The WebSocket link to a hosted server (`rook_engine::session::wire`).
+- A `fetch` network for HttpService and assets, and the system
+  clipboard.

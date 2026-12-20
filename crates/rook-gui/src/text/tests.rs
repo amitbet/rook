@@ -242,3 +242,26 @@ fn caret_stops() {
     let b = lay_out(&mut f, &empty, Vec2::new(200.0, 100.0), None);
     assert_eq!(b.index_at(Vec2::new(500.0, 5.0)), Some(0));
 }
+
+/// Without an install, text draws with Rook's own Source Sans 3: the
+/// default family and families that aren't there (falling back to it),
+/// bold too. Source Sans 3 is Source Sans Pro's newer release, so the
+/// widths land near the install's (107 for this at 24).
+#[test]
+fn own_fonts_without_an_install() {
+    let mut config = Config::empty();
+    config.network = false;
+    let mut f = Fonts::default();
+    f.set_resolver(Arc::new(Resolver::new(config)));
+    let hello = "Hello, world!";
+    let (w, h, fits) = bounds(&mut f, &source(hello, "SourceSans", 24.0), (400.0, 200.0));
+    assert!((100.0..115.0).contains(&w) && h == 24.0 && fits, "{w} {h}");
+    let bold = bounds(
+        &mut f,
+        &source(hello, "SourceSansBold", 24.0),
+        (400.0, 200.0),
+    );
+    assert!(bold.0 > w, "{bold:?}");
+    let gotham = bounds(&mut f, &source(hello, "Gotham", 24.0), (400.0, 200.0));
+    assert!(gotham.0 > 0.0, "{gotham:?}");
+}

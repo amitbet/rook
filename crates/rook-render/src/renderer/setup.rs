@@ -144,6 +144,7 @@ impl Renderer {
             "{} ({:?}, driver {} {})",
             info.name, info.backend, info.driver, info.driver_info
         );
+        let depth_format = crate::main_depth_format(&device);
         let tonemap = Tonemap::new(&device, color_format);
         let post = crate::renderer::passes::post::Post::new(&device);
         let scatter = crate::batch::scatter::Scatter::new(&device);
@@ -163,6 +164,8 @@ impl Renderer {
             device,
             queue,
             color_format,
+            depth_format,
+            stage_timing: true,
             view_formats,
             block_compression,
             pipelines,

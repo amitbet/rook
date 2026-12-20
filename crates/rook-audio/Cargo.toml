@@ -13,6 +13,8 @@ default = ["output"]
 # The output device (`Output`, through cpal). The engine leaves it off: it
 # only needs the effects.
 output = ["dep:cpal", "dep:windows", "dep:windows-core"]
+# The output in a web page: cpal's WebAudio host (wasm32 only).
+web = ["output", "cpal/wasm-bindgen"]
 
 [dependencies]
 cpal = { workspace = true, optional = true }

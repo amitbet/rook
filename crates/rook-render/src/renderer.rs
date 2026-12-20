@@ -47,6 +47,13 @@ pub struct Renderer {
     /// The GPU, its backend and driver, for logs and crash reports.
     gpu: String,
     color_format: wgpu::TextureFormat,
+    /// The main pass's depth format ([`crate::main_depth_format`]), read
+    /// once: asking the device for its features crosses into JavaScript
+    /// in a browser.
+    depth_format: wgpu::TextureFormat,
+    /// Time each stage of recording ([`Renderer::stage_times`]): a clock
+    /// read per stage, which a browser answers through JavaScript.
+    stage_timing: bool,
     /// See [`UploadContext::view_formats`].
     view_formats: bool,
     /// See [`UploadContext::block_compression`].

@@ -9,7 +9,7 @@ use rook_engine::{DataModel, InputEvent, MouseLock, Options};
 use rook_lua::LogEntry;
 use rook_render::Camera;
 
-use crate::link::Link;
+use crate::link::{Link, MAX_FRAME};
 
 /// The page's game: the client's end of a play session.
 pub struct Play {
@@ -76,11 +76,13 @@ impl Play {
         self.view_mut().set_viewport(width, height);
     }
 
-    /// One drawn frame, `dt` seconds after the last: the link brings what
-    /// the server sent (the local one steps it at 60 Hz meanwhile), the
-    /// client applies it and steps once by `dt`, and what it sends goes
-    /// back over the link.
+    /// One drawn frame, `dt` seconds after the last (at most
+    /// [`MAX_FRAME`] counts: a longer gap is dropped): the link brings
+    /// what the server sent (the local one steps it at 60 Hz by the same
+    /// time meanwhile), the client applies it and steps once by that time,
+    /// and what it sends goes back over the link.
     pub fn advance(&mut self, dt: f64) {
+        let dt = dt.clamp(0.0, MAX_FRAME);
         self.link.pump(dt, &mut self.inbox);
         for msg in self.inbox.drain(..) {
             self.client.deliver(&msg);

@@ -217,7 +217,7 @@ impl Renderer {
                 image: &self.image_layout,
                 lights: &self.lights.layout,
             };
-            self.pipelines = Pipelines::new(&self.device, self.color_format, layouts, true);
+            self.pipelines = Pipelines::new(&self.device, FRAME_FORMAT, layouts, true);
             self.gui.rebuild_world(&self.device, layouts);
         }
     }

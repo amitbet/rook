@@ -5,10 +5,13 @@
 //! (what the C libraries linked in ask of their host) is ordinary Rust
 //! that runs natively too, which is how its tests run.
 
+pub mod chime;
+pub mod input;
 pub mod keys;
 pub mod link;
 pub mod platform;
 pub mod play;
+pub mod stdio;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasi;
@@ -58,6 +61,10 @@ pub fn options() -> Options {
         endpoints: Some(Arc::new(endpoints)),
         // wasm32 addresses 4 GiB at most; Luau's share stays well under.
         memory_limit: 512 << 20,
+        // Sounds load in the background as in Roblox: holding a frame
+        // until they have would fetch and decode every queued file in it,
+        // past the loader's per-frame budget.
+        wait_for_sounds: false,
         ..Options::default()
     }
 }
@@ -65,6 +72,7 @@ pub fn options() -> Options {
 /// Play the sample world: a server in the page, and the local player's
 /// client joined to it with the page's controls.
 pub fn play_sample(options: &Options) -> Result<Play, String> {
+    chime::install();
     let server = LocalLink::sample(options, SAMPLE)?;
     let (link, joined) = LocalLink::join(server, PLAYER.0, PLAYER.1).map_err(|e| e.to_string())?;
     Play::new(Box::new(link), &joined, options, &[CONTROLS])

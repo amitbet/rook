@@ -1,9 +1,10 @@
 //! Rook's own defaults: a table of the 2009 client's `rbxasset://` paths
 //! that modern installs lack, mapped to the public assets modern Studio
 //! fetches for them (`docs/behavior/content/asset-fetching.md`, "The 2009
-//! client's paths"). Rook ships no files: material textures come from
-//! Roblox like any asset ([`crate::materials`]), and the head mesh is built
-//! in code by `rook-render`.
+//! client's paths"). Rook ships no Roblox files: material textures come
+//! from Roblox like any asset ([`crate::materials`]), and the head mesh is
+//! built in code by `rook-render`. The files it does ship, open fonts,
+//! are in [`super::own_files`].
 
 /// The asset that stands in for a legacy `rbxasset://` path, compared
 /// without case.

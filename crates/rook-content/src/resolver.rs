@@ -22,6 +22,7 @@ pub mod kept;
     reason = "the content cache, install lookup and decode workers are rook-platform's known exception (docs/design/architecture.md#crate-layout)"
 )]
 mod overrides;
+pub mod own_files;
 #[expect(
     clippy::disallowed_methods,
     reason = "the content cache, install lookup and decode workers are rook-platform's known exception (docs/design/architecture.md#crate-layout)"
@@ -187,7 +188,9 @@ impl Resolver {
     /// Resolve with only the local providers (no network, no cache): for
     /// content needed at startup, such as the head mesh.
     pub fn resolve_local(&self, r: &ContentRef) -> Option<Fetched> {
-        let (kind, file) = self.locate_local(r)?;
+        let Some((kind, file)) = self.locate_local(r) else {
+            return self.own_file(r);
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = "the content cache, install lookup and decode workers are rook-platform's known exception (docs/design/architecture.md#crate-layout)"
@@ -196,6 +199,23 @@ impl Resolver {
             .map_err(|e| tracing::warn!(target: "content", "{}: {e}", file.display()))
             .ok()?;
         Some(Fetched::new(bytes, kind, file.display().to_string()))
+    }
+
+    /// Rook's own file for an `rbxasset://` reference ([`own_files`]),
+    /// where the provider order has Rook's defaults.
+    fn own_file(&self, r: &ContentRef) -> Option<Fetched> {
+        let ContentRef::File(path) = r else {
+            return None;
+        };
+        if !self.order.contains(&ProviderKind::Defaults) {
+            return None;
+        }
+        let bytes = own_files::own_file(path)?;
+        Some(Fetched::new(
+            bytes,
+            SourceKind::Defaults,
+            format!("rbxasset://{path} (Rook's own)"),
+        ))
     }
 
     /// The local file an `rbxasset://` reference names, without reading it.
@@ -262,13 +282,17 @@ impl Resolver {
                             .packages
                             .as_ref()
                             .is_some_and(|p| p.version().is_some());
-                        let why = match (downloaded, &self.install) {
-                            (false, None) => {
-                                "no Roblox install found, and no Roblox packages downloaded"
-                            }
-                            _ => "no such file in Roblox's packages or install",
+                        let failure = match (downloaded, &self.install) {
+                            (false, None) => Failure::new(
+                                FailureKind::NotInstalled,
+                                "no Roblox install found, and no Roblox packages downloaded",
+                            ),
+                            _ => Failure::new(
+                                FailureKind::NotFound,
+                                "no such file in Roblox's packages or install",
+                            ),
                         };
-                        return Err(Failure::new(FailureKind::NotFound, why));
+                        return Err(failure);
                     }
                 }
             }

@@ -29,6 +29,12 @@ tracing.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
+[features]
+# Rook's own fonts (Source Sans 3, resources/fonts) built in, for text
+# where no Roblox install has fonts: the desktop apps turn it on. The web
+# page hands them in at run time instead (resolver::own_files).
+own-fonts = []
+
 [dev-dependencies]
 rook-platform = { workspace = true, features = ["native"] }
 

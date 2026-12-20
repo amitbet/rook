@@ -71,3 +71,29 @@ fn walks_with_w() {
         "{root:?} vs {after:?}"
     );
 }
+
+/// At 10 frames a second, and with frames longer than the most one may
+/// stand for, the local server's clock keeps with the client's: both drop
+/// the same time, and the fraction of a step left over is kept.
+#[test]
+fn clocks_keep_together_under_load() {
+    let mut play = started();
+    for dt in [0.1, 0.37, 0.023, 0.1, 0.05] {
+        for _ in 0..20 {
+            play.advance(dt);
+        }
+        let client = play.view().now();
+        let server = play.local_server().expect("in the page").now();
+        assert!(
+            (client - server).abs() < link::STEP,
+            "dt {dt}: client {client}, server {server}"
+        );
+    }
+}
+
+/// The page's frame keeps to the content loader's budget: sounds load in
+/// the background rather than every queued file in one frame.
+#[test]
+fn sounds_load_in_the_background() {
+    assert!(!crate::options().wait_for_sounds);
+}

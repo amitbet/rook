@@ -32,6 +32,13 @@ impl Renderer {
         self.record_time
     }
 
+    /// Time each stage of recording from now on, or not (then
+    /// [`Renderer::stage_times`] stays zero): on by default; a web page
+    /// turns it off, since each clock read crosses into JavaScript.
+    pub fn set_stage_timing(&mut self, on: bool) {
+        self.stage_timing = on;
+    }
+
     /// Where [`Renderer::record_time`] went.
     pub fn stage_times(&self) -> StageTimes {
         self.stage_times

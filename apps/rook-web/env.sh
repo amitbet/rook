@@ -9,10 +9,13 @@ LIB="$SYS/lib/wasm32-wasip1"
 export CC_wasm32_unknown_unknown="$WASI_SDK/bin/clang"
 export CXX_wasm32_unknown_unknown="$WASI_SDK/bin/clang++"
 export AR_wasm32_unknown_unknown="$WASI_SDK/bin/llvm-ar"
-export CFLAGS_wasm32_unknown_unknown="--target=wasm32-wasip1 --sysroot=$SYS -msimd128 -mbulk-memory -mnontrapping-fptoint -msign-ext -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -D_WASI_EMULATED_PROCESS_CLOCKS"
+# 128-bit SIMD is on (every WebGPU browser has it); ROOK_WEB_SIMD=0 builds
+# without it, to compare.
+if [ "${ROOK_WEB_SIMD:-1}" = 0 ]; then simd_c="" simd_rs=""; else simd_c="-msimd128 " simd_rs="+simd128,"; fi
+export CFLAGS_wasm32_unknown_unknown="--target=wasm32-wasip1 --sysroot=$SYS ${simd_c}-mbulk-memory -mnontrapping-fptoint -msign-ext -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -D_WASI_EMULATED_PROCESS_CLOCKS"
 export CXXFLAGS_wasm32_unknown_unknown="$CFLAGS_wasm32_unknown_unknown -fexceptions"
 export CXXSTDLIB_wasm32_unknown_unknown=c++
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-L $LIB/eh -L $LIB \
- -C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext \
+ -C target-feature=${simd_rs}+bulk-memory,+nontrapping-fptoint,+sign-ext \
  -C link-arg=-lc++abi -C link-arg=-lunwind -C link-arg=-lc -C link-arg=-lwasi-emulated-process-clocks \
  --cfg getrandom_backend=\"wasm_js\""

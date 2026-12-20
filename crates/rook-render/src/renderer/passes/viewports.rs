@@ -222,11 +222,7 @@ impl Renderer {
                 FRAME_FORMAT,
                 attachment | wgpu::TextureUsages::TEXTURE_BINDING,
             ),
-            depth: target(
-                "rook viewport depth",
-                main_depth_format(&self.device),
-                attachment,
-            ),
+            depth: target("rook viewport depth", self.depth_format, attachment),
             globals,
             globals_group,
         }
@@ -272,12 +268,12 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
-                    stencil_ops: main_depth_format(&self.device)
-                        .has_stencil_aspect()
-                        .then_some(wgpu::Operations {
+                    stencil_ops: self.depth_format.has_stencil_aspect().then_some(
+                        wgpu::Operations {
                             load: wgpu::LoadOp::Clear(0),
                             store: wgpu::StoreOp::Discard,
-                        }),
+                        },
+                    ),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,

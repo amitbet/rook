@@ -20,7 +20,8 @@ rook-types.workspace = true
 rook-client = { workspace = true, features = ["window"] }
 rook-scene.workspace = true
 rook-platform = { workspace = true, features = ["native"] }
-rook-content.workspace = true
+# Rook's own fonts, for GUI text where no Roblox install has them.
+rook-content = { workspace = true, features = ["own-fonts"] }
 rook-engine.workspace = true
 rook-lua.workspace = true
 rfd.workspace = true

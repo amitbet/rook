@@ -13,10 +13,18 @@ use rook_lua::{LogEntry, MessageType};
 /// The server's fixed step: 60 Hz, as Rook's and Roblox's.
 pub const STEP: f64 = 1.0 / 60.0;
 
-/// Server steps taken at most in one [`Link::pump`]: a page that falls
-/// behind (a background tab, a long frame) drops time rather than
-/// spiralling, as the native server thread does past its lag limit.
-const MAX_STEPS: u32 = 4;
+/// The most real time one frame may stand for, in seconds: a page that
+/// falls behind (a background tab, a long frame) drops the rest, as the
+/// native window does. The client steps by at most this
+/// ([`crate::play::Play::advance`]) and passes the same clamped time to
+/// the link, so the local server drops exactly what the client drops and
+/// the two clocks stay together.
+pub const MAX_FRAME: f64 = 0.1;
+
+/// Server steps one pump can take: [`MAX_FRAME`] and the remainder of the
+/// last pump. Only a caller that ignores [`MAX_FRAME`] reaches it; the
+/// time past it is dropped then.
+const MAX_STEPS: u32 = 8;
 
 /// The client's connection to its server. A link is made already joined:
 /// whatever makes it returns the [`Joined`] the client starts from, so the
@@ -27,9 +35,10 @@ pub trait Link {
     /// thread takes everything sent before it steps.
     fn send(&mut self, msg: ToServer);
 
-    /// Let `dt` seconds of real time pass on the link and add what the
-    /// server sent meanwhile to `inbox`, oldest first. The local link
-    /// steps its server here; a remote one only drains what arrived.
+    /// Let `dt` seconds of real time pass on the link (at most
+    /// [`MAX_FRAME`]) and add what the server sent meanwhile to `inbox`,
+    /// oldest first. The local link steps its server by `dt` here; a
+    /// remote one keeps its own time and only drains what arrived.
     fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>);
 
     /// The server's script output since the last call, for the page's
@@ -108,16 +117,12 @@ impl Link for LocalLink {
         self.outbox.push(msg);
     }
 
+    /// Steps the server by whole 60 Hz steps, keeping the fraction of a
+    /// step left over for the next pump.
     fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>) {
-        self.behind += dt;
-        let mut steps = 0;
+        self.behind = (self.behind + dt).min(f64::from(MAX_STEPS) * STEP);
         while self.behind >= STEP {
-            if steps == MAX_STEPS {
-                self.behind = 0.0;
-                break;
-            }
             self.behind -= STEP;
-            steps += 1;
             self.step(inbox);
         }
     }

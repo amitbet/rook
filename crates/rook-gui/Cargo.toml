@@ -23,6 +23,7 @@ rustc-hash.workspace = true
 profiling.workspace = true
 
 [dev-dependencies]
+rook-content = { workspace = true, features = ["own-fonts"] }
 rook-types = { workspace = true, features = ["counters"] }
 
 [lints]

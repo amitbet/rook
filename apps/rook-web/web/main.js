@@ -24,11 +24,16 @@ async function main() {
     return;
   }
   overlay.textContent = "";
-  if (new URLSearchParams(location.search).has("stats")) {
-    setInterval(() => {
-      overlay.textContent = `${window.rook.gpu()}\n${window.rook.frame_stats()}`;
-    }, 1000);
-  }
+  // What Rust says over the game (a lost GPU, being recovered or not),
+  // and with `?stats` the frame times.
+  const stats = new URLSearchParams(location.search).has("stats");
+  setInterval(() => {
+    const lines = [];
+    const status = window.rook.status();
+    if (status) lines.push(status);
+    if (stats) lines.push(window.rook.gpu(), window.rook.frame_stats());
+    overlay.textContent = lines.join("\n");
+  }, 500);
 }
 
 main().catch((e) => fail(`Rook failed to start: ${e}`));

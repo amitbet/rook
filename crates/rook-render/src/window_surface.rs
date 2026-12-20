@@ -2,6 +2,7 @@
 //! never touch the GPU API.
 
 use rook_platform::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::{Camera, RenderError, Renderer};
@@ -10,9 +11,23 @@ use crate::{Camera, RenderError, Renderer};
 pub struct WindowSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// The format the frame is drawn through: the surface's own, or an
+    /// sRGB view of it ([`WindowSurface::create`]).
+    view_format: wgpu::TextureFormat,
     renderer: Renderer,
+    /// Why the device was lost, once it has been (the GPU reset, the
+    /// driver updated, a browser dropped the device): set from wgpu's
+    /// callback.
+    lost: Arc<Mutex<Option<String>>>,
+    /// Frames in a row with no image to draw into.
+    misses: u32,
     presented: bool,
 }
+
+/// Frames in a row without an image to draw into before the surface
+/// counts as [`WindowSurface::broken`]: a resize or a minimized window
+/// misses a few; a surface that never recovers misses every one.
+const MAX_MISSES: u32 = 120;
 
 fn present_mode(vsync: bool) -> wgpu::PresentMode {
     if vsync {
@@ -60,16 +75,36 @@ impl WindowSurface {
         if let Some(srgb) = caps.formats.iter().find(|f| f.is_srgb()) {
             config.format = *srgb;
         }
+        // The tonemap writes linear color for the target to encode as
+        // sRGB. A browser's canvas has no sRGB format (WebGPU offers
+        // bgra8unorm and rgba8unorm), but takes an sRGB view of one, so
+        // the frame draws through that: drawn into the plain format it
+        // would come out too dark.
+        let view_format = config.format.add_srgb_suffix();
+        if view_format != config.format {
+            config.view_formats = vec![view_format];
+        }
         config.present_mode = present_mode(vsync);
         // One frame queued, not wgpu's default two: at the display's rate
         // each frame waits for the screen before it starts, so it shows the
         // mouse as it is then, rather than two or three refreshes late.
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
-        let mut renderer = Renderer::new(&adapter, device, queue, config.format);
+        let lost = Arc::new(Mutex::new(None));
+        {
+            let lost = lost.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                *lost.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(format!("{reason:?}: {message}"));
+            });
+        }
+        let mut renderer = Renderer::new(&adapter, device, queue, view_format);
         renderer.size_targets(config.width, config.height);
         Ok(Self {
             surface,
+            view_format,
+            lost,
+            misses: 0,
             config,
             renderer,
             presented: false,
@@ -86,6 +121,18 @@ impl WindowSurface {
 
     pub fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    /// The widest or tallest this surface can be: the device's largest
+    /// texture.
+    pub fn max_size(&self) -> u32 {
+        self.renderer.device.limits().max_texture_dimension_2d
+    }
+
+    /// Destroy the GPU device, as a GPU reset would: [`broken`](Self::broken)
+    /// says so from then on. For testing an app's recovery.
+    pub fn lose_device(&self) {
+        self.renderer.device.destroy();
     }
 
     pub fn presented(&self) -> bool {
@@ -110,15 +157,36 @@ impl WindowSurface {
     }
 
     /// `None` when the surface had to be set up again.
-    fn next_frame(&self) -> Option<wgpu::SurfaceTexture> {
+    fn next_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                self.misses = 0;
+                Some(t)
+            }
             _ => {
+                self.misses += 1;
                 self.surface.configure(&self.renderer.device, &self.config);
                 None
             }
         }
+    }
+
+    /// Why this surface can't draw any more, if it can't: its device was
+    /// lost, or it has had no image to draw into for [`MAX_MISSES`] frames
+    /// in a row. The app makes a new one (or says so); this one only
+    /// keeps trying to set itself up again.
+    pub fn broken(&self) -> Option<String> {
+        if let Some(why) = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Some(format!("the GPU device was lost ({why})"));
+        }
+        (self.misses >= MAX_MISSES)
+            .then(|| format!("no image to draw into for {} frames", self.misses))
     }
 
     /// How long it waited for the display to free an image, which isn't
@@ -131,7 +199,10 @@ impl WindowSurface {
             return asked.elapsed();
         };
         let display = asked.elapsed();
-        let view = frame.texture.create_view(&Default::default());
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.view_format),
+            ..Default::default()
+        });
         // Wrapped so the shader's sines stay precise in long sessions.
         self.renderer.set_time((clock % 3600.0) as f32);
         let (width, height) = (self.config.width, self.config.height);

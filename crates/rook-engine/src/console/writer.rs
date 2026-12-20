@@ -25,11 +25,14 @@ static JOBS: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
 fn jobs() -> Option<&'static Mutex<Sender<Job>>> {
     JOBS.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
-        rook_platform::get()
+        match rook_platform::get()
             .threads
             .spawn("rook-output", Box::new(move || write(&rx)))
-            .ok()
-            .map(|()| Mutex::new(tx))
+        {
+            Ok(()) => Some(Mutex::new(tx)),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(e) => panic!("start the output thread: {e}"),
+        }
     })
     .as_ref()
 }

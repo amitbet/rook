@@ -112,6 +112,10 @@ pub enum FailureKind {
     /// Nowhere has it: no such file in the install, or asset delivery says
     /// the asset doesn't exist.
     NotFound,
+    /// A file of Roblox's install, with no install or downloaded packages
+    /// to read it from (a sandbox, the web page): Rook's gap, not the
+    /// place's, so it's summarized rather than warned about per file.
+    NotInstalled,
     /// Asset delivery refuses it (not public, or needs an account).
     Forbidden,
     /// A form Rook doesn't resolve (asset version ids).
@@ -132,6 +136,7 @@ impl FailureKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::NotFound => "not-found",
+            Self::NotInstalled => "not-installed",
             Self::Forbidden => "forbidden",
             Self::Unsupported => "unsupported",
             Self::Offline => "offline",

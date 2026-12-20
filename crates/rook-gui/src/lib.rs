@@ -217,8 +217,8 @@ impl Default for Gui {
 }
 
 impl Gui {
-    /// Where fonts in the Roblox install are read from. Without one, text
-    /// has no fonts and draws nothing.
+    /// Where fonts are read from: the Roblox install's, else Rook's own
+    /// (rook-content's `own_files`). With neither, text draws nothing.
     pub fn set_content(&mut self, resolver: Arc<rook_content::Resolver>) {
         self.fonts.set_resolver(resolver);
         self.screen_changed();

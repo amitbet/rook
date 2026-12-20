@@ -4169,6 +4169,7 @@ dependencies = [
  "getrandom 0.4.3",
  "glam 0.33.12",
  "js-sys",
+ "rook-audio",
  "rook-content",
  "rook-dom",
  "rook-engine",

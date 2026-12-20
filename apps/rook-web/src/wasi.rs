@@ -20,6 +20,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use rook_platform::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::stdio::Lines;
+
 const SUCCESS: i32 = 0;
 const EBADF: i32 = 8;
 const EINVAL: i32 = 28;
@@ -32,13 +34,14 @@ struct Ciovec {
     len: usize,
 }
 
-/// Unfinished lines written to stdout (0) and stderr (1), printed whole.
-static PENDING: Mutex<[String; 2]> = Mutex::new([String::new(), String::new()]);
+/// Unfinished lines written to stdout (0) and stderr (1).
+static PENDING: Mutex<[Lines; 2]> = Mutex::new([Lines::new(), Lines::new()]);
 
 /// # Safety
 ///
 /// wasi-libc passes `iovs` pointing at `count` ciovecs, each pointing at
-/// `len` readable bytes, and `written` pointing at a writable `usize`.
+/// `len` readable bytes (any pointer when `len` is 0), and `written`
+/// pointing at a writable `usize`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __imported_wasi_snapshot_preview1_fd_write(
     fd: i32,
@@ -51,24 +54,27 @@ unsafe extern "C" fn __imported_wasi_snapshot_preview1_fd_write(
         2 => 1,
         _ => return EBADF,
     };
-    let mut total = 0;
+    let mut total: usize = 0;
     let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
     for i in 0..count {
         // SAFETY: as the caller promises, above.
-        let bytes = unsafe {
-            let iov = &*iovs.add(i);
-            std::slice::from_raw_parts(iov.buf, iov.len)
+        let iov = unsafe { &*iovs.add(i) };
+        if iov.len == 0 {
+            // Its pointer may be anything, so no slice is made of it.
+            continue;
+        }
+        let Some(sum) = total.checked_add(iov.len) else {
+            return EINVAL;
         };
-        total += bytes.len();
-        pending[stream].push_str(&String::from_utf8_lossy(bytes));
-    }
-    while let Some(end) = pending[stream].find('\n') {
-        let line: String = pending[stream].drain(..=end).collect();
-        let line = line.trim_end();
-        if stream == 0 {
-            web_sys::console::log_1(&line.into());
-        } else {
-            web_sys::console::error_1(&line.into());
+        total = sum;
+        // SAFETY: as the caller promises, above; `len` isn't 0.
+        let bytes = unsafe { std::slice::from_raw_parts(iov.buf, iov.len) };
+        for line in pending[stream].push(bytes) {
+            if stream == 0 {
+                web_sys::console::log_1(&line.into());
+            } else {
+                web_sys::console::error_1(&line.into());
+            }
         }
     }
     // SAFETY: as the caller promises, above.
@@ -76,8 +82,11 @@ unsafe extern "C" fn __imported_wasi_snapshot_preview1_fd_write(
     SUCCESS
 }
 
-/// The page's clocks: the wall clock for `CLOCK_REALTIME` (0), else
-/// time since the module started (monotonic, process and thread time).
+/// The page's clocks: the wall clock for `CLOCK_REALTIME` (0), and time
+/// since the module started for `CLOCK_MONOTONIC` (1). The CPU-time clocks
+/// (2, process; 3, thread) are approximated by that monotonic time: the
+/// page has one thread and no CPU-time clock, so it's the time that
+/// passed, not CPU spent (Luau's `os.clock` reads it).
 ///
 /// # Safety
 ///
@@ -89,12 +98,12 @@ unsafe extern "C" fn __imported_wasi_snapshot_preview1_clock_time_get(
     time: *mut u64,
 ) -> i32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    let since = if id == 0 {
-        SystemTime::now()
+    let since = match id {
+        0 => SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-    } else {
-        START.get_or_init(Instant::now).elapsed()
+            .unwrap_or_default(),
+        1..=3 => START.get_or_init(Instant::now).elapsed(),
+        _ => return EINVAL,
     };
     let nanos = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX);
     // SAFETY: as the caller promises, above.
@@ -130,13 +139,18 @@ extern "C" fn __imported_wasi_snapshot_preview1_environ_get(_: i32, _: i32) -> i
 ///
 /// # Safety
 ///
-/// `buf` points at `len` writable bytes.
+/// `buf` points at `len` writable bytes, which may be uninitialized.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __imported_wasi_snapshot_preview1_random_get(buf: *mut u8, len: usize) -> i32 {
-    // SAFETY: as the caller promises, above.
-    let out = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-    match getrandom03::fill(out) {
-        Ok(()) => SUCCESS,
+    if len == 0 {
+        return SUCCESS;
+    }
+    // SAFETY: as the caller promises, above; viewed as maybe-uninitialized
+    // bytes, which `fill_uninit` only writes.
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<u8>>(), len) };
+    match getrandom03::fill_uninit(out) {
+        Ok(_) => SUCCESS,
         Err(_) => EINVAL,
     }
 }

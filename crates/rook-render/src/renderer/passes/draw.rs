@@ -58,7 +58,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: main_depth_format(&self.device),
+            format: self.depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -82,7 +82,11 @@ impl Renderer {
         self.upload_files(UploadBudget::frame());
         let mut times = StageTimes::default();
         let mut lap = start;
+        let timed = self.stage_timing;
         let mut stage = |time: &mut std::time::Duration| {
+            if !timed {
+                return;
+            }
             let now = rook_platform::time::Instant::now();
             *time = now - lap;
             lap = now;
@@ -370,7 +374,8 @@ impl Renderer {
                     load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: main_depth_format(&self.device)
+                stencil_ops: self
+                    .depth_format
                     .has_stencil_aspect()
                     .then_some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0),

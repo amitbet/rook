@@ -97,8 +97,9 @@ pub(super) fn finish(done: &Done, job: Job, outcome: Outcome) -> bool {
 
 /// Start `count` threads named `name-i`, at below-normal priority, each
 /// running `work` on the most urgent item of a shared queue until it
-/// closes. False if the platform has no threads at all (a browser): then
-/// the queue's owner runs the work itself.
+/// closes. False if the platform has no threads at all (a browser, where
+/// spawning is `Unsupported`): then the queue's owner runs the work
+/// itself.
 pub(super) fn spawn_threads<K, V>(
     name: &str,
     count: usize,
@@ -125,9 +126,14 @@ where
                     }
                 }
             });
-        // One thread is enough; with none the caller runs the work.
-        if spawned.is_err() {
-            return i > 0;
+        // One thread is enough. On a platform without threads (a
+        // browser) the caller runs the work; anything else failing to
+        // start a thread is a real fault.
+        match spawned {
+            Ok(_) => {}
+            Err(_) if i > 0 => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return false,
+            Err(e) => panic!("starting a content thread: {e}"),
         }
     }
     true

@@ -1,5 +1,5 @@
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -46,6 +46,27 @@ pub struct Output<K> {
     changes: Arc<Changes>,
     /// `None` where the system doesn't say when its devices change.
     _watch: Option<Watch>,
+    heard: Arc<Heard>,
+    /// [`resume`](Self::resume) was called: a stream opened later starts
+    /// at once too.
+    resumed: bool,
+}
+
+/// What the device's callback has played, for readouts and tests.
+#[derive(Debug, Default)]
+struct Heard {
+    frames: AtomicU64,
+    /// The loudest sample of the last callback, as f32 bits.
+    peak: AtomicU32,
+}
+
+impl Heard {
+    fn note(&self, data: &[f32], channels: usize) {
+        let frames = data.len() / channels.max(1);
+        self.frames.fetch_add(frames as u64, Ordering::Relaxed);
+        let peak = data.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        self.peak.store(peak.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// The device being played through.
@@ -82,6 +103,38 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
             failed: false,
             changes,
             _watch: watch,
+            heard: Arc::default(),
+            resumed: false,
+        }
+    }
+
+    /// Frames the device has played since this opened, and the loudest
+    /// sample of the last buffer (0 to 1): whether sound really goes out.
+    pub fn heard(&self) -> (u64, f32) {
+        (
+            self.heard.frames.load(Ordering::Relaxed),
+            f32::from_bits(self.heard.peak.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Let the device play. A browser starts a page's audio suspended
+    /// until the player interacts with it (its autoplay rule), so the page
+    /// calls this from an input event: the stream open now resumes, and
+    /// one opened later (the device opens with the first thing to hear)
+    /// resumes as it opens. Elsewhere output always plays and this only
+    /// notes the call.
+    pub fn resume(&mut self) {
+        self.resumed = true;
+        self.resume_open();
+    }
+
+    fn resume_open(&self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.resumed
+            && let Some(open) = &self.open
+        {
+            let cpal::platform::StreamInner::WebAudio(stream) = open._stream.as_inner();
+            let _ = stream.audio_context().resume();
         }
     }
 
@@ -177,6 +230,7 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
         let stream = match format {
             cpal::SampleFormat::F32 => {
                 let mixer = mixer.clone();
+                let heard = self.heard.clone();
                 let mut realtime = Realtime::default();
                 device.build_output_stream(
                     &config,
@@ -186,6 +240,7 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
                             Ok(mut m) => m.mix(data, channels),
                             Err(_) => data.fill(0.0),
                         }
+                        heard.note(data, channels);
                     },
                     error,
                     None,
@@ -194,6 +249,7 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
             cpal::SampleFormat::I16 => {
                 let mixer = mixer.clone();
                 let mut buffer = Vec::new();
+                let heard = self.heard.clone();
                 let mut realtime = Realtime::default();
                 device.build_output_stream(
                     &config,
@@ -204,6 +260,7 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
                             Ok(mut m) => m.mix(&mut buffer, channels),
                             Err(_) => buffer.fill(0.0),
                         }
+                        heard.note(&buffer, channels);
                         for (d, s) in data.iter_mut().zip(&buffer) {
                             *d = (s * 32767.0) as i16;
                         }
@@ -222,6 +279,7 @@ impl<K: Hash + Eq + Copy + Send + 'static> Output<K> {
             name,
             lost,
         });
+        self.resume_open();
         Ok(())
     }
 }

@@ -70,4 +70,47 @@ RunService:BindToRenderStep("RookWebControls", 200, function(dt)
 	camera.Focus = CFrame.new(focus)
 end)
 
+-- A small HUD: the game's name and the controls, in Rook's own font.
+local hud = Instance.new("ScreenGui")
+hud.Name = "RookHud"
+hud.ResetOnSpawn = false
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+title.BackgroundTransparency = 0.35
+title.BorderSizePixel = 0
+title.Position = UDim2.new(1, -312, 0, 12)
+title.Size = UDim2.fromOffset(300, 58)
+title.Font = Enum.Font.SourceSansBold
+title.TextSize = 30
+title.TextColor3 = Color3.fromRGB(255, 140, 60)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "  Rook"
+title.Parent = hud
+local help = Instance.new("TextLabel")
+help.Name = "Help"
+help.BackgroundTransparency = 1
+help.Position = UDim2.new(0, 10, 0, 34)
+help.Size = UDim2.new(1, -20, 0, 18)
+help.Font = Enum.Font.SourceSans
+help.TextSize = 15
+help.TextColor3 = Color3.fromRGB(235, 235, 235)
+help.TextXAlignment = Enum.TextXAlignment.Left
+help.Text = "WASD walk · Space jump · right mouse turn"
+help.Parent = title
+hud.Parent = player:WaitForChild("PlayerGui")
+
+-- The page's own chime (synthesized by the page, rbxasset://sounds/rook/),
+-- on each jump.
+local chime = Instance.new("Sound")
+chime.Name = "Chime"
+chime.SoundId = "rbxasset://sounds/rook/chime.wav"
+chime.Volume = 0.6
+chime.Parent = workspace
+UserInputService.InputBegan:Connect(function(input, processed)
+	if input.KeyCode == Enum.KeyCode.Space and not processed then
+		chime:Play()
+	end
+end)
+
 print("Rook web: LocalScript running. WASD to walk, Space to jump, right mouse or arrows to turn, wheel to zoom.")
