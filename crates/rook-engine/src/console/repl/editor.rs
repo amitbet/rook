@@ -8,12 +8,13 @@
 //! `local`s. [`PasteBurst`] tells reedline which keys were pasted, from how
 //! fast they arrive, so the paste goes in as one edit with its newlines.
 
+use rook_platform::time::Instant;
 use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mlua::chunk::Compiler;
 use nu_ansi_term::Color;

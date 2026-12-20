@@ -128,7 +128,8 @@ impl UserData for LRandom {
 )]
 pub(crate) fn random_new(lua: &Lua, seed: LuaValue) -> mlua::Result<LRandom> {
     if seed.is_nil() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now =
+            rook_platform::time::SystemTime::now().duration_since(rook_platform::time::UNIX_EPOCH);
         return Ok(LRandom::new(now.map_or(0, |d| d.as_nanos() as u64)));
     }
     let number = match &seed {

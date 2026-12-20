@@ -16,11 +16,22 @@ wgpu.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
-pollster.workspace = true
 rustc-hash.workspace = true
 rook-platform.workspace = true
 profiling.workspace = true
 wesl-core.workspace = true
+
+# Blocking on the device's creation, which a browser can't do (the web
+# build awaits it instead).
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+pollster.workspace = true
+
+# The browser's WebGPU. Its objects aren't Send there, but a page has one
+# thread: `fragile-send-sync-non-atomic-wasm` lets the renderer keep the
+# same Send bounds as on native, which holds while nothing shares it
+# between workers (no atomics in the build).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
 
 [build-dependencies]
 wesl.workspace = true

@@ -209,8 +209,8 @@ fn stored_thumbnails_answer_while_fresh_or_the_service_is_down() {
     let refs = dir.join("cache/refs").join(&key);
     let line = std::fs::read_to_string(&refs).unwrap();
     let mut parts: Vec<&str> = line.trim_end().splitn(5, ' ').collect();
-    let old = (std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
-        .duration_since(std::time::UNIX_EPOCH)
+    let old = (rook_platform::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+        .duration_since(rook_platform::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         .to_string();

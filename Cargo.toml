@@ -106,6 +106,9 @@ slotmap = "1.1"
 # Every hash map and set (clippy.toml bans std's): fast, and the same
 # iteration order every run
 rustc-hash = "2.1"
+# The clocks on every target, the browser's included (rook-platform's
+# `time`): std's own types where std has a clock.
+web-time = "1.1"
 # Constrained Delaunay triangulation: closing terrain ring seams (rook-terrain)
 spade = { version = "2.15", default-features = false, features = ["std"] }
 profiling = "1"
@@ -255,6 +258,8 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.rook-terrain]
 opt-level = 1
+[profile.dev.package.rook-web]
+opt-level = 1
 [profile.dev.package.rook-types]
 opt-level = 1
 [profile.dev.package.xtask]
@@ -278,6 +283,16 @@ lto = "fat"
 codegen-units = 1
 opt-level = "s"
 
+# The web client's module (apps/rook-web): built for speed (a frame's
+# whole budget runs in it), the whole program at once, no debug info.
+# panic = "abort" is the browser target's own; written so it stays.
+[profile.web]
+inherits = "release"
+debug = false
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
 
 # mlua with its heap dump left out on WASI (no tmpfile there): the
 # DynApp-hosted server build (apps/rook-dynapp/README.md).

@@ -203,7 +203,7 @@ fn a_shown_modal_button_frees_the_mouse() {
     assert_eq!(lock(&session), crate::MouseLock::Free);
 
     let client = session.client(index).unwrap();
-    let start = std::time::Instant::now();
+    let start = rook_platform::time::Instant::now();
     for _ in 0..1000 {
         assert_eq!(client.mouse_lock(), crate::MouseLock::Free);
     }

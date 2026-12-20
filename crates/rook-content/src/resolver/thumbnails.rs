@@ -5,7 +5,8 @@
 //! domain. Requests are anonymous. What the service answers is in
 //! `docs/behavior/content/thumbnails.md`.
 
-use std::time::{Duration, Instant};
+use rook_platform::time::Instant;
+use std::time::Duration;
 
 use rook_platform::endpoints::Endpoints;
 use rook_platform::network::Request;

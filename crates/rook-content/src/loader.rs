@@ -15,11 +15,11 @@ mod workers;
 use workers::*;
 pub use workers::{set_decode_threads, set_script_compiler};
 
+use rook_platform::time::Instant;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 use queue::Queue;
 
@@ -33,6 +33,11 @@ use crate::{ContentRef, Failure, FailureKind, Fetched, Resolver};
 /// of assets moving without hammering the service; they wait rather than
 /// compute, so they don't come out of the thread budget.
 const FETCHERS: usize = 4;
+
+/// How long one [`Loader::poll`] fetches and decodes where there are no
+/// threads to do it on: a little of each frame, so loading never stalls
+/// one (a browser's frame is 16 ms).
+const INLINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Jobs queued or running on every loader in the process.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -197,12 +202,22 @@ impl Loader {
         self.waiting.values().map(Vec::len).sum()
     }
 
-    /// Results finished since the last call, without waiting.
+    /// Results finished since the last call, without waiting. Without
+    /// threads to fetch on (a browser), this fetches and decodes waiting
+    /// requests first, most urgent first, for up to [`INLINE_BUDGET`].
     pub fn poll(&mut self) -> Vec<(Ticket, Outcome)> {
         let mut out = Vec::new();
         let Some(workers) = &self.workers else {
             return out;
         };
+        if let Some(work) = &workers.inline {
+            let start = Instant::now();
+            while start.elapsed() < INLINE_BUDGET
+                && let Some((job, (), priority)) = workers.jobs.try_pop()
+            {
+                work(job, (), priority);
+            }
+        }
         while let Ok((job, outcome)) = workers.done.try_recv() {
             for ticket in self.waiting.remove(&job).unwrap_or_default() {
                 out.push((ticket, outcome.clone()));
@@ -217,6 +232,11 @@ impl Loader {
         let mut out = Vec::new();
         while !self.waiting.is_empty() {
             let Some(workers) = &self.workers else { break };
+            if let Some(work) = &workers.inline {
+                while let Some((job, (), priority)) = workers.jobs.try_pop() {
+                    work(job, (), priority);
+                }
+            }
             let Ok((job, outcome)) = workers.done.recv() else {
                 break;
             };

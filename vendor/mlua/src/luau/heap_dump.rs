@@ -1,3 +1,6 @@
+// WebAssembly leaves the heap dump out (no tmpfile), and with it these.
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem;
@@ -26,16 +29,16 @@ impl HeapDump {
                 .unwrap_or(cstr!("unknown"))
         }
 
-        // WASI has no temporary files to dump into.
-        #[cfg(target_os = "wasi")]
+        // WebAssembly (WASI, or the browser) has no temporary files to dump into.
+        #[cfg(target_family = "wasm")]
         {
             let _ = category_name;
             let _ = state;
             return None;
         }
-        #[cfg(not(target_os = "wasi"))]
+        #[cfg(not(target_family = "wasm"))]
         let mut buf = Vec::new();
-        #[cfg(not(target_os = "wasi"))]
+        #[cfg(not(target_family = "wasm"))]
         unsafe {
             let file = libc::tmpfile();
             if file.is_null() {
@@ -54,9 +57,9 @@ impl HeapDump {
             libc::fclose(file);
         }
 
-        #[cfg(not(target_os = "wasi"))]
+        #[cfg(not(target_family = "wasm"))]
         let buf = String::from_utf8(buf).ok()?.into_boxed_str();
-        #[cfg(not(target_os = "wasi"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let data = json::parse(unsafe { mem::transmute::<&str, &'static str>(&buf) }).ok()?;
             Some(HeapDump { data, buf })

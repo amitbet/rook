@@ -11,9 +11,10 @@
 //! larger version replaces it under the hash it first loaded by
 //! ([`Files::take_upgraded`]).
 
+use rook_platform::time::Instant;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rook_content::decode::image::Image;
 use rook_content::decode::mesh::Mesh;

@@ -12,8 +12,9 @@
 //! each from the part's point nearest the camera.
 
 use glam::{Vec2, Vec3};
+use rook_platform::time::Instant;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rook_content::decode::mesh::Mesh;
 use rook_render::{Camera, DrawShape, ImageHash, ImagePlacement, Layer, MeshHash, PartInstance};

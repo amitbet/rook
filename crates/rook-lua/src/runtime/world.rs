@@ -83,7 +83,7 @@ pub struct LogEntry {
     /// `time()` when it was logged.
     pub time: f64,
     /// Wall-clock time when it was logged.
-    pub wall: std::time::SystemTime,
+    pub wall: rook_platform::time::SystemTime,
     /// Where it came from, as Studio shows it: `Script:3` (the script's
     /// name and line).
     pub source: Option<String>,
@@ -414,7 +414,7 @@ impl World {
             kind,
             message,
             time,
-            wall: std::time::SystemTime::now(),
+            wall: rook_platform::time::SystemTime::now(),
             source,
         });
     }

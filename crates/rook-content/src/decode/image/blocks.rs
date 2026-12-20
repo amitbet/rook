@@ -223,6 +223,10 @@ fn level_size(width: u32, height: u32, level: usize) -> (u32, u32) {
 
 /// An RGBA8 level of `w` × `h`, made whole blocks by repeating its last
 /// column and row, and its new size.
+#[cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "only the ISPC encoder pads")
+)]
 fn padded(level: &[u8], w: u32, h: u32) -> (Cow<'_, [u8]>, u32, u32) {
     let (pw, ph) = (w.next_multiple_of(4), h.next_multiple_of(4));
     if (pw, ph) == (w, h) {

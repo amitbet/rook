@@ -166,8 +166,8 @@ fn install_options(dir: &std::path::Path) -> Options {
 /// busy machine can hold up for seconds), or give up after a while.
 fn step_until(dm: &mut DataModel, mut done: impl FnMut(&[String]) -> bool) -> Vec<String> {
     let mut out = Vec::new();
-    let give_up = std::time::Instant::now() + Duration::from_secs(30);
-    while std::time::Instant::now() < give_up {
+    let give_up = rook_platform::time::Instant::now() + Duration::from_secs(30);
+    while rook_platform::time::Instant::now() < give_up {
         dm.step();
         out.extend(lines(dm));
         if done(&out) {

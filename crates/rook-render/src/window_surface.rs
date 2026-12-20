@@ -1,7 +1,8 @@
 //! The renderer owns a window's surface as it owns its device, so apps
 //! never touch the GPU API.
 
-use std::time::{Duration, Instant};
+use rook_platform::time::Instant;
+use std::time::Duration;
 
 use crate::{Camera, RenderError, Renderer};
 
@@ -22,7 +23,21 @@ fn present_mode(vsync: bool) -> wgpu::PresentMode {
 }
 
 impl WindowSurface {
+    /// A surface drawing into `window`, waiting for the GPU device.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn new(
+        window: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<Self, RenderError> {
+        pollster::block_on(Self::create(window, width, height, vsync))
+    }
+
+    /// A surface drawing into `window` (a canvas, in a browser), once the
+    /// GPU device is there: a browser hands out its adapter and device
+    /// later, and its page can't block waiting for them.
+    pub async fn create(
         window: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
@@ -33,10 +48,11 @@ impl WindowSurface {
         let surface = instance
             .create_surface(window)
             .map_err(|e| RenderError::Surface(e.to_string()))?;
-        let adapter = crate::renderer::adapter(&instance, Some(&surface))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Renderer::device_descriptor(&adapter)))
-                .map_err(|e| RenderError::Device(e.to_string()))?;
+        let adapter = crate::renderer::request_adapter(&instance, Some(&surface)).await?;
+        let (device, queue) = adapter
+            .request_device(&Renderer::device_descriptor(&adapter))
+            .await
+            .map_err(|e| RenderError::Device(e.to_string()))?;
         let mut config = surface
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| RenderError::Surface("not supported by the adapter".into()))?;

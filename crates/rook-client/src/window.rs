@@ -14,9 +14,10 @@ mod readout;
 
 pub use winit;
 
+use rook_platform::time::Instant;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rook_engine::settings::user_settings::{Pacing, PlayerSettings};
 use rook_engine::{InputEvent, MouseLock};

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rook</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+  #game { display: block; width: 100vw; height: 100vh; outline: none; }
+  #overlay {
+    position: fixed; left: 8px; top: 8px; padding: 4px 8px; border-radius: 4px;
+    font: 12px/1.4 ui-monospace, Menlo, monospace; color: #eee; background: #0008;
+    pointer-events: none; white-space: pre;
+  }
+  #overlay:empty { display: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="overlay">Loading…</div>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

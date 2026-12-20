@@ -32,7 +32,7 @@ use draws::worlds::World;
 use passes::tonemap::{FRAME_FORMAT, Tonemap};
 use passes::transparent::TransparentParts;
 use passes::viewports::Viewports;
-pub(crate) use setup::adapter;
+pub(crate) use setup::request_adapter;
 
 /// Water's phase wraps here: a whole number of its 25 normal frames'
 /// cycles (20 units each) and of both waves' periods (40 and 25,

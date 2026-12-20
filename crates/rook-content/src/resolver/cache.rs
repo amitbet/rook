@@ -14,7 +14,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Failure, FailureKind};
 
@@ -152,7 +153,7 @@ impl Cache {
     /// Delete the blobs not used for `age`, then the references they leave
     /// behind. Returns (blobs deleted, bytes freed).
     pub fn prune_older_than(&self, age: Duration) -> (usize, u64) {
-        let now = SystemTime::now();
+        let now = system_now();
         let mut freed = (0, 0);
         for (path, size, used) in self.blobs() {
             let old = now.duration_since(used).is_ok_and(|a| a > age);
@@ -178,7 +179,7 @@ impl Cache {
     /// Delete references whose blob is gone, failures past
     /// [`NEGATIVE_TTL`], and temporary files a crash left over a day ago.
     fn prune_refs(&self) {
-        let now = SystemTime::now();
+        let now = system_now();
         for path in files_under(&self.dir.join("refs")) {
             let stale_tmp = path
                 .extension()
@@ -226,7 +227,7 @@ impl Cache {
     }
 
     pub fn get(&self, key: &str) -> Cached {
-        self.get_at(key, SystemTime::now())
+        self.get_at(key, system_now())
     }
 
     fn get_at(&self, key: &str, now: SystemTime) -> Cached {
@@ -381,8 +382,18 @@ pub fn parse_size(text: &str) -> Option<u64> {
     (n >= 0.0).then_some((n * scale as f64) as u64)
 }
 
+/// Now, as the files' own times are kept: the cache compares with their
+/// modified times (std's), while the clock is the platform's, which a
+/// browser build can read too.
+pub(crate) fn system_now() -> SystemTime {
+    let since = rook_platform::time::SystemTime::now()
+        .duration_since(rook_platform::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    UNIX_EPOCH + since
+}
+
 fn unix_now() -> u64 {
-    SystemTime::now()
+    system_now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
@@ -436,7 +447,7 @@ mod tests {
     #[test]
     fn trims_least_recently_used() {
         let cache = Cache::open(crate::tests::temp_dir("cache-trim")).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        let old = system_now() - Duration::from_secs(10 * 24 * 60 * 60);
         for (key, bytes) in [
             ("asset-1", [1u8; 100]),
             ("asset-2", [2; 100]),
@@ -506,7 +517,7 @@ mod tests {
             panic!("not remembered");
         };
         assert_eq!(f, missing);
-        let later = SystemTime::now() + NEGATIVE_TTL + Duration::from_secs(1);
+        let later = system_now() + NEGATIVE_TTL + Duration::from_secs(1);
         assert!(matches!(cache.get_at("asset-1", later), Cached::Miss));
         // Network errors aren't remembered.
         cache

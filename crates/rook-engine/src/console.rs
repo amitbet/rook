@@ -53,6 +53,18 @@ fn show(line: String, no_color: bool) {
     }
 }
 
+/// `wall` in the local time zone. Through the time since the epoch, since
+/// in a browser `wall` isn't std's SystemTime, which chrono takes.
+fn local_time(wall: rook_platform::time::SystemTime) -> chrono::DateTime<chrono::Local> {
+    let since = wall
+        .duration_since(rook_platform::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
+    chrono::DateTime::from_timestamp(secs, since.subsec_nanos())
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+}
+
 fn style(kind: MessageType) -> Style {
     let color = match kind {
         MessageType::Output => AnsiColor::BrightBlue,
@@ -75,7 +87,7 @@ pub(crate) fn print_rook(kind: MessageType, message: &str, terminal: bool) {
         kind,
         message: message.to_owned(),
         time: 0.0,
-        wall: std::time::SystemTime::now(),
+        wall: rook_platform::time::SystemTime::now(),
         source: None,
     };
     print_to("Rook", &entry, terminal);
@@ -91,7 +103,7 @@ pub fn print_entry(side: &str, entry: &LogEntry) {
 fn print_to(side: &str, entry: &LogEntry, terminal: bool) {
     let dim = Style::new().dimmed();
     let s = style(entry.kind);
-    let time = chrono::DateTime::<chrono::Local>::from(entry.wall).format("%H:%M:%S%.3f");
+    let time = local_time(entry.wall).format("%H:%M:%S%.3f");
     let context = match &entry.source {
         Some(source) => format!("{side} - {source}"),
         None => side.to_owned(),

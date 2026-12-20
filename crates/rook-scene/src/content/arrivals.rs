@@ -10,8 +10,9 @@
 //! draws what it drew while its file loaded, as if the file had come a
 //! few frames later, which a download can always do.
 
+use rook_platform::time::Instant;
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rook_dom::InstanceId;
 use rustc_hash::FxHashSet;

@@ -1,7 +1,7 @@
 //! Content fetched over the network: assets from the asset delivery API,
 //! texture packs and thumbnails, kept in the cache once read.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use super::*;
 use crate::Thumbnail;
@@ -294,7 +294,7 @@ impl Resolver {
                     SourceKind::Cache,
                     format!("{} {url}", path.display()),
                 );
-                let fresh = SystemTime::now()
+                let fresh = super::cache::system_now()
                     .duration_since(stored)
                     .is_ok_and(|age| age < THUMBNAIL_TTL);
                 if fresh {

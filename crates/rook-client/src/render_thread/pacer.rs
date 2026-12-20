@@ -1,7 +1,8 @@
 //! When each frame starts: one after the other or overlapped with the last,
 //! whichever keeps frames coming fastest without adding latency.
 
-use std::time::{Duration, Instant};
+use rook_platform::time::Instant;
+use std::time::Duration;
 
 /// How the frames run: one after the other, or overlapped, and when the
 /// main thread starts each.

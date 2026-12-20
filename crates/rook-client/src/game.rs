@@ -46,7 +46,7 @@ pub struct Game {
     /// Run mode: real time the server hasn't stepped yet, in seconds.
     behind: f64,
     /// When loading the place started (`--bench` times content from it).
-    pub(crate) load_start: std::time::Instant,
+    pub(crate) load_start: rook_platform::time::Instant,
     /// The client runs Roblox's CoreScripts, whose menu Escape opens.
     core_menu: bool,
     pub(crate) name: String,
@@ -82,7 +82,7 @@ struct Finish {
     options: Options,
     script: Option<String>,
     client_script: Option<String>,
-    load_start: std::time::Instant,
+    load_start: rook_platform::time::Instant,
     name: String,
 }
 
@@ -112,7 +112,7 @@ pub struct Setup {
 impl Loading {
     /// Start loading a place (see [`Game::load`]).
     pub fn begin(path: &Path, setup: &Setup) -> anyhow::Result<Self> {
-        let load_start = std::time::Instant::now();
+        let load_start = rook_platform::time::Instant::now();
         let bytes = rook_platform::get().files.read(path)?;
         let options = Options {
             content: Some(setup.content.clone()),
@@ -278,7 +278,7 @@ impl Game {
             Mode::Play { server, client } => {
                 let frame = server.step();
                 self.server_steps.push(frame.took);
-                let start = std::time::Instant::now();
+                let start = rook_platform::time::Instant::now();
                 for msg in &frame.messages {
                     client.deliver(msg);
                 }
@@ -289,7 +289,7 @@ impl Game {
                 self.client_steps.push(start.elapsed());
             }
             Mode::Run(host) => {
-                let start = std::time::Instant::now();
+                let start = rook_platform::time::Instant::now();
                 host.step();
                 host.updates();
                 self.server_steps.push(start.elapsed());
@@ -312,7 +312,7 @@ impl Game {
     pub(crate) fn advance(&mut self, dt: f64) {
         match &mut self.mode {
             Mode::Play { server, client } => {
-                let start = std::time::Instant::now();
+                let start = rook_platform::time::Instant::now();
                 for frame in server.frames() {
                     self.server_steps.push(frame.took);
                     for msg in &frame.messages {
@@ -322,7 +322,7 @@ impl Game {
                 // Applying the server's changes counts towards the client's
                 // next step, as it does in lockstep.
                 self.delivering += start.elapsed();
-                let start = std::time::Instant::now();
+                let start = rook_platform::time::Instant::now();
                 client.step_by(dt);
                 for msg in client.outgoing() {
                     server.deliver(msg);

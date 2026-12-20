@@ -4,7 +4,8 @@
 //! the render thread while the next one steps
 //! (docs/design/architecture/threads-and-frames.md#frame-order).
 
-use std::time::{Duration, Instant};
+use rook_platform::time::Instant;
+use std::time::Duration;
 
 use glam::{Mat3, Vec3};
 use rook_engine::InputEvent;

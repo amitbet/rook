@@ -18,22 +18,34 @@ enum Job {
     Flush(SyncSender<()>),
 }
 
-static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+static JOBS: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
 
-fn jobs() -> &'static Mutex<Sender<Job>> {
+/// The output thread's inbox; `None` on a platform without threads (a
+/// browser), where lines are written as they're printed.
+fn jobs() -> Option<&'static Mutex<Sender<Job>>> {
     JOBS.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
         rook_platform::get()
             .threads
             .spawn("rook-output", Box::new(move || write(&rx)))
-            .expect("start the output thread");
-        Mutex::new(tx)
+            .ok()
+            .map(|()| Mutex::new(tx))
     })
+    .as_ref()
 }
 
 fn send(job: Job) -> bool {
-    jobs()
-        .lock()
+    let Some(jobs) = jobs() else {
+        // No thread to hand it to: written here, and flushes are at once.
+        if let Job::Line { text, terminal } = job {
+            crate::logging::record(&text);
+            if terminal {
+                super::show(text, true);
+            }
+        }
+        return false;
+    };
+    jobs.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .send(job)
         .is_ok()

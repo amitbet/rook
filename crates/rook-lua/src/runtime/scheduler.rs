@@ -9,9 +9,9 @@
 //!
 //! Frame order and resumption points: `docs/design/architecture/scripting.md#signals-and-scheduler-rook-luas-signal-and-scheduler`.
 
+use rook_platform::time::Instant;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
-use std::time::Instant;
 
 /// Which resumption point a timer belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

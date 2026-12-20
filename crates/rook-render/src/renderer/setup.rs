@@ -3,17 +3,29 @@
 
 use super::*;
 
+/// The adapter to draw with. Async because a browser answers WebGPU's
+/// requests later; native callers block on it ([`adapter`]).
+pub(crate) async fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, RenderError> {
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| RenderError::Adapter(e.to_string()))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, RenderError> {
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: surface,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))
-    .map_err(|e| RenderError::Adapter(e.to_string()))
+    pollster::block_on(request_adapter(instance, surface))
 }
 
 impl Renderer {
@@ -253,11 +265,13 @@ impl Renderer {
     }
 
     /// A renderer without a window, for screenshots and tests.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn headless() -> Result<Self, RenderError> {
         Self::headless_with(Self::device_descriptor)
     }
 
     /// A renderer without a window on a device `descriptor` asks for.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn headless_with(
         descriptor: impl FnOnce(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
     ) -> Result<Self, RenderError> {

@@ -5,10 +5,24 @@ use super::*;
 use std::sync::mpsc::{RecvTimeoutError, SendError};
 use std::time::Duration;
 
-#[derive(Debug)]
+/// A fetcher's work on one job; false once results have nowhere to go.
+pub(super) type Work = Arc<dyn Fn(Job, (), f32) -> bool + Send + Sync>;
+
 pub(super) struct Workers {
     pub(super) jobs: Arc<Queue<Job, ()>>,
     pub(super) done: Receiver<(Job, Outcome)>,
+    /// On a platform without threads (a browser), the fetch work, which
+    /// the loader runs itself from [`super::Loader::poll`].
+    pub(super) inline: Option<Work>,
+}
+
+impl std::fmt::Debug for Workers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workers")
+            .field("jobs", &self.jobs)
+            .field("inline", &self.inline.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for Workers {
@@ -83,13 +97,15 @@ pub(super) fn finish(done: &Done, job: Job, outcome: Outcome) -> bool {
 
 /// Start `count` threads named `name-i`, at below-normal priority, each
 /// running `work` on the most urgent item of a shared queue until it
-/// closes.
+/// closes. False if the platform has no threads at all (a browser): then
+/// the queue's owner runs the work itself.
 pub(super) fn spawn_threads<K, V>(
     name: &str,
     count: usize,
     queue: &Arc<Queue<K, V>>,
     work: impl Fn(K, V, f32) -> bool + Send + Clone + 'static,
-) where
+) -> bool
+where
     K: std::hash::Hash + Eq + Clone + Send + 'static,
     V: Send + 'static,
 {
@@ -109,12 +125,12 @@ pub(super) fn spawn_threads<K, V>(
                     }
                 }
             });
-        // With no thread at all nothing would ever finish; one is enough.
-        if spawned.is_err() && i > 0 {
-            break;
+        // One thread is enough; with none the caller runs the work.
+        if spawned.is_err() {
+            return i > 0;
         }
-        spawned.expect("starting a content thread");
     }
+    true
 }
 
 /// Decode threads; 1 until the engine sets it.
@@ -161,12 +177,13 @@ pub(super) type DecodeJob = Box<dyn FnOnce() + Send>;
 /// Queue decoding on the process's decode pool, starting it the first
 /// time, behind decoding of a lower `priority` (the fetch's, as it was when
 /// fetching began).
+/// Without threads, the job runs here and now.
 pub(super) fn queue_decode(job: DecodeJob, priority: f32) {
-    pub(super) static POOL: OnceLock<Arc<Queue<u64, DecodeJob>>> = OnceLock::new();
+    pub(super) static POOL: OnceLock<Option<Arc<Queue<u64, DecodeJob>>>> = OnceLock::new();
     pub(super) static NEXT: AtomicU64 = AtomicU64::new(0);
     let pool = POOL.get_or_init(|| {
         let queue = Arc::new(Queue::new());
-        spawn_threads(
+        let started = spawn_threads(
             "rook-decode",
             DECODE_THREADS.load(Ordering::Relaxed),
             &queue,
@@ -175,9 +192,12 @@ pub(super) fn queue_decode(job: DecodeJob, priority: f32) {
                 true
             },
         );
-        queue
+        started.then_some(queue)
     });
-    pool.push(NEXT.fetch_add(1, Ordering::Relaxed), job, priority);
+    match pool {
+        Some(pool) => pool.push(NEXT.fetch_add(1, Ordering::Relaxed), job, priority),
+        None => job(),
+    }
 }
 
 /// How long before a texture Roblox is still making is asked for again
@@ -243,31 +263,31 @@ pub(super) fn spawn_fetchers(resolver: &Arc<Resolver>) -> Workers {
     let (done_tx, done) = channel();
     let resolver = resolver.clone();
     let requeue = jobs.clone();
-    spawn_threads(
-        "rook-content",
-        FETCHERS,
-        &jobs,
-        move |job: Job, (), priority| {
-            let fetched = resolver.resolve_as(&job.0, job.1);
-            match fetched {
-                Err(f) if crate::resolver::being_generated(&f) => {
-                    retry_later(&requeue, job, priority);
-                    true
-                }
-                Ok(fetched) if needs_decoding(job.1, &fetched) => {
-                    let done = done_tx.clone();
-                    queue_decode(
-                        Box::new(move || {
-                            let outcome = decode(job.1, fetched);
-                            finish(&done, job, outcome);
-                        }),
-                        priority,
-                    );
-                    true
-                }
-                outcome => finish(&done_tx, job, outcome),
+    let work = move |job: Job, (), priority| {
+        let fetched = resolver.resolve_as(&job.0, job.1);
+        match fetched {
+            Err(f) if crate::resolver::being_generated(&f) => {
+                retry_later(&requeue, job, priority);
+                true
             }
-        },
-    );
-    Workers { jobs, done }
+            Ok(fetched) if needs_decoding(job.1, &fetched) => {
+                let done = done_tx.clone();
+                queue_decode(
+                    Box::new(move || {
+                        let outcome = decode(job.1, fetched);
+                        finish(&done, job, outcome);
+                    }),
+                    priority,
+                );
+                true
+            }
+            outcome => finish(&done_tx, job, outcome),
+        }
+    };
+    let inline: Option<Work> = if spawn_threads("rook-content", FETCHERS, &jobs, work.clone()) {
+        None
+    } else {
+        Some(Arc::new(work))
+    };
+    Workers { jobs, done, inline }
 }

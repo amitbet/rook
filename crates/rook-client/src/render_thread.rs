@@ -16,8 +16,9 @@ mod pacer;
 
 pub(crate) use pacer::Pacer;
 
+use rook_platform::time::Instant;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A frame's work on the render thread; returns how long of it was spent
 /// waiting for the display (for a swap chain image), which isn't cost.

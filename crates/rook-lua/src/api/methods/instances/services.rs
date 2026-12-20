@@ -79,8 +79,8 @@ pub(super) fn policy_info(lua: &Lua, _: InstanceId, _: &Args) -> ApiResult<Outco
 /// shares (creator-docs Workspace:GetServerTimeNow); one machine's clock
 /// here.
 pub(super) fn server_time_now(lua: &Lua, _: InstanceId, _: &Args) -> ApiResult<Outcome> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = rook_platform::time::SystemTime::now()
+        .duration_since(rook_platform::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     Outcome::ret(lua, now)
 }

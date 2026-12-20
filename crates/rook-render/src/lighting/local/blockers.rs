@@ -7,8 +7,9 @@
 //! diffuse light"; docs/behavior/lighting/local-lights.md, "Shadows";
 //! docs/behavior/lighting/sun.md).
 
+use rook_platform::time::Instant;
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use glam::{IVec2, IVec3, Mat3};
 

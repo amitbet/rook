@@ -9,8 +9,9 @@
 //! give the same results every run), or by itself at 60 Hz of real time
 //! ([`ServerThread::run`]), as a server does for players.
 
+use rook_platform::time::Instant;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(feature = "repl")]
 use rook_lua::MessageType;

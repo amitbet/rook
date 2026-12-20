@@ -35,7 +35,7 @@ fn decodes_a_wav() {
 
 /// `reader`'s sound once its chunks have all decoded.
 fn decoded(reader: &Reader) -> &Reader {
-    let start = std::time::Instant::now();
+    let start = rook_platform::time::Instant::now();
     while !reader.decoded.as_ref().is_none_or(|d| d.is_done()) {
         assert!(start.elapsed().as_secs() < 10, "the sound never decoded");
         std::thread::yield_now();
@@ -77,7 +77,7 @@ fn voices_share_a_decode_that_goes_with_them() {
         unreachable!()
     };
     // The decode thread lets go of it between chunks.
-    let start = std::time::Instant::now();
+    let start = rook_platform::time::Instant::now();
     while held.strong_count() > 0 {
         assert!(start.elapsed().as_secs() < 10, "the decode was kept");
         std::thread::yield_now();

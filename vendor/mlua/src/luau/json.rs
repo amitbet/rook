@@ -1,3 +1,6 @@
+// WebAssembly leaves the heap dump out (no tmpfile), and with it these.
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+
 use std::array;
 use std::collections::HashMap;
 use std::iter::Peekable;

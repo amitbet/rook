@@ -13,6 +13,7 @@ pub mod files;
 pub mod network;
 pub mod parallel;
 pub mod threads;
+pub mod time;
 
 use std::sync::OnceLock;
 

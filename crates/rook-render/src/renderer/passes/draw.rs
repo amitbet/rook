@@ -78,12 +78,12 @@ impl Renderer {
     /// budget.
     pub fn render(&mut self, target: &wgpu::TextureView, width: u32, height: u32, camera: &Camera) {
         profiling::scope!("Renderer::render");
-        let start = std::time::Instant::now();
+        let start = rook_platform::time::Instant::now();
         self.upload_files(UploadBudget::frame());
         let mut times = StageTimes::default();
         let mut lap = start;
         let mut stage = |time: &mut std::time::Duration| {
-            let now = std::time::Instant::now();
+            let now = rook_platform::time::Instant::now();
             *time = now - lap;
             lap = now;
         };

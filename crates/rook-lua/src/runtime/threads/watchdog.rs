@@ -13,9 +13,10 @@
 
 #![allow(unsafe_code)]
 
+use rook_platform::time::Instant;
 use std::cell::Cell;
 use std::ffi::c_int;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mlua::{Lua, ffi};
 

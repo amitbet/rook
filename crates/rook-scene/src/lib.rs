@@ -157,7 +157,7 @@ pub struct SceneCache {
     /// may still grow on screen ([`SceneCache::note_streaming`]).
     streaming: FxHashSet<usize>,
     /// When those were last looked over.
-    streamed_at: Option<std::time::Instant>,
+    streamed_at: Option<rook_platform::time::Instant>,
 }
 
 impl SceneCache {

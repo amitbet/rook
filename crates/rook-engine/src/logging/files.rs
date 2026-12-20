@@ -1,5 +1,6 @@
+use rook_platform::time::SystemTime;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Runs whose logs are kept whatever their age.
 const KEEP_RUNS: usize = 30;

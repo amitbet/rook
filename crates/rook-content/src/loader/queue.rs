@@ -98,6 +98,19 @@ impl<K: Hash + Eq + Clone, V> Queue<K, V> {
         }
     }
 
+    /// The most urgent item and its priority, if one is waiting and the
+    /// queue is open; never waits (a loader without threads runs its
+    /// jobs itself, [`super::Loader::poll`]).
+    pub(super) fn try_pop(&self) -> Option<(K, V, f32)> {
+        let mut s = self.state.lock().expect("work queue");
+        if !s.open {
+            return None;
+        }
+        let (_, key) = s.order.pop_first()?;
+        let (rank, value) = s.items.remove(&key).expect("queued item");
+        Some((key, value, f32::from_bits(rank.0)))
+    }
+
     /// Stop handing out items: every `pop` returns `None` from now on.
     pub(super) fn close(&self) {
         self.state.lock().expect("work queue").open = false;

@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use rook_platform::time::Instant;
+use std::time::Duration;
 
 use super::*;
 use crate::assembly::bodies::SLEEP_ACCELERATION;
