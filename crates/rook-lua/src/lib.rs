@@ -19,8 +19,9 @@ pub use api::methods::camera::rays::{Lens, rolled, viewport_ray};
 pub use api::methods::characters::movement::drives as humanoid_drives;
 pub use api::methods::characters::movement::face_camera;
 pub use api::methods::characters::ownership::{
-    AUTO_MIN_HOLD, AUTO_OWNERSHIP_RADIUS, AUTO_RELEASE_RADIUS, AUTO_SWITCH_MARGIN, AutoOwner,
-    OwnedHere, assign_automatic, authority, network_owner, owned_by,
+    AUTO_MAX_ASSEMBLIES, AUTO_MIN_HOLD, AUTO_OWNERSHIP_RADIUS, AUTO_RELEASE_RADIUS,
+    AUTO_REVOKE_TIME, AUTO_SWITCH_MARGIN, AutoOwner, AutoScratch, OwnedHere, assign_automatic,
+    authority, automatic_owner, network_owner, owned_by, revoke_automatic,
 };
 pub use api::methods::characters::{
     Avatar, BuildRig, RigSource, RigType, Scales, character_root, humanoid_of_root, humanoid_root,

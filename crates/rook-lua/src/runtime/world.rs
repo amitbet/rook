@@ -332,6 +332,11 @@ pub struct World {
         FxHashMap<InstanceId, crate::api::methods::characters::ownership::AutoOwner>,
     /// The parts of those assemblies, and their owners.
     pub(crate) auto_by_part: FxHashMap<InstanceId, InstanceId>,
+    /// Assemblies taken back from their owners for moving implausibly, by
+    /// root part, and until when the server keeps them.
+    pub(crate) auto_revoked: FxHashMap<InstanceId, f64>,
+    /// Scratch kept between steps.
+    pub(crate) auto_scratch: crate::api::methods::characters::ownership::AutoScratch,
     /// What this client's server made it the owner of (a client's).
     pub owned_here: crate::OwnedHere,
     /// Picks spawns and spots on them.
@@ -414,6 +419,8 @@ impl World {
             no_auto_ownership: FxHashSet::default(),
             auto_owners: FxHashMap::default(),
             auto_by_part: FxHashMap::default(),
+            auto_revoked: FxHashMap::default(),
+            auto_scratch: Default::default(),
             owned_here: crate::OwnedHere::default(),
             // A fixed seed: runs repeat exactly.
             spawn_random: crate::types::random::LRandom::new(1),

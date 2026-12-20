@@ -108,6 +108,74 @@ struct Walk {
     part: InstanceId,
     pending: Option<Pose>,
     shown: Option<CFrame>,
+    /// The last pose taken, to judge the next by.
+    motion: Option<Motion>,
+}
+
+/// Where a client's last accepted pose put a part, when (server time), how
+/// fast it said it moved, and how much farther it may go than the time
+/// since allows (a token bucket: poses that arrive bunched up spend it,
+/// time refills it, up to [`PoseLimits::latency`]'s worth).
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    at: Vec3,
+    time: f64,
+    linear: Vec3,
+    credit: f32,
+}
+
+/// How a client's poses may move what it simulates, in the server's time.
+/// A pose past these is dropped; one of a part the engine gave the client
+/// (automatic ownership) also takes the part back for the server.
+#[derive(Debug, Clone, Copy)]
+pub struct PoseLimits {
+    /// How much earlier or bunched up than the server's clock poses may
+    /// arrive (network jitter), in seconds.
+    pub latency: f64,
+    /// How far past what its speed allows a part may go, in studs.
+    pub displacement_slack: f32,
+    /// Fastest a loose part the client was given may move, in studs/s,
+    /// and spin, in radians/s.
+    pub auto_max_speed: f32,
+    pub auto_max_angular: f32,
+    /// How far past `rook_lua::AUTO_RELEASE_RADIUS` from its owner's
+    /// character such a part may go, in studs.
+    pub reach_slack: f32,
+    /// How much faster than its Humanoid's WalkSpeed and jump a character
+    /// may move (times [`Self::character_factor`], plus this), in studs/s,
+    /// and how fast it may spin, in radians/s.
+    pub character_factor: f32,
+    pub character_slack: f32,
+    pub character_max_angular: f32,
+}
+
+impl Default for PoseLimits {
+    fn default() -> Self {
+        Self {
+            latency: 0.5,
+            displacement_slack: 4.0,
+            auto_max_speed: 500.0,
+            auto_max_angular: 60.0,
+            reach_slack: 20.0,
+            character_factor: 1.5,
+            character_slack: 16.0,
+            character_max_angular: 60.0,
+        }
+    }
+}
+
+/// What a pose moves, as its plausibility goes.
+#[derive(Debug, Clone, Copy)]
+enum Posed {
+    /// The client's character, moving as its Humanoid allows (`walk` and
+    /// `jump` the speeds it may reach on its own), or seated in something
+    /// that moves it (`None`, limited as a loose part).
+    Character(Option<(f32, f32)>),
+    /// A loose part the engine gave the client, whose character is at
+    /// `owner`.
+    Given { owner: Vec3 },
+    /// What a script made the client the owner of: the script trusts it.
+    Set,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +213,8 @@ pub struct Game {
     behind: f64,
     next_user: i64,
     pub logs: Vec<Log>,
+    /// How full clients' and viewers' poses may move what they simulate.
+    pub pose_limits: PoseLimits,
 }
 
 impl std::fmt::Debug for Game {
@@ -202,6 +272,7 @@ impl Game {
             behind: 0.0,
             next_user: 0,
             logs: Vec::new(),
+            pose_limits: PoseLimits::default(),
         };
         game.collect_logs();
         Ok(game)
@@ -396,9 +467,25 @@ impl Game {
             let dom = &self.host.server().runtime().world().dom;
             rook_lua::character_root(dom, self.clients[index].player)
         };
+        let at = self.clients[index]
+            .walks
+            .iter()
+            .position(|w| w.part == pose.part);
+        let walk = at.map(|i| self.clients[index].walks[i]);
+        let Some(motion) = self.plausible(index, &pose, walk.as_ref()) else {
+            // A part the engine gave the client goes back to the server.
+            let mut w = self.host.server().runtime().world_mut();
+            if rook_lua::revoke_automatic(&mut w, pose.part)
+                && let Some(i) = at
+            {
+                self.clients[index].walks.remove(i);
+            }
+            return;
+        };
         let walks = &mut self.clients[index].walks;
-        if let Some(walk) = walks.iter_mut().find(|w| w.part == pose.part) {
-            walk.pending = Some(pose);
+        if let Some(i) = at {
+            walks[i].pending = Some(pose);
+            walks[i].motion = Some(motion);
             return;
         }
         let others = walks.iter().filter(|w| Some(w.part) != character).count();
@@ -415,7 +502,136 @@ impl Game {
             part: pose.part,
             pending: Some(pose),
             shown: None,
+            motion: Some(motion),
         });
+    }
+
+    /// What client `index`'s pose of a part becomes, if the server believes
+    /// it: within the speeds it may move at ([`Posed`], [`PoseLimits`]),
+    /// no farther from where the last pose (or the server) put it than
+    /// those speeds go in the time since, and a part the engine gave the
+    /// client near its character.
+    fn plausible(&self, index: usize, pose: &Pose, walk: Option<&Walk>) -> Option<Motion> {
+        let limits = self.pose_limits;
+        let now = self.host.server().now();
+        let posed = self.posed(index, pose.part)?;
+        let (v, spin) = (pose.linear, pose.angular.length());
+        let to = pose.cframe.position;
+        let (here, moving) = {
+            let dom = &self.host.server().runtime().world().dom;
+            (
+                dom.cframe_property(pose.part, "CFrame")?.position,
+                dom.vector3_property(pose.part, "AssemblyLinearVelocity")
+                    .unwrap_or_default(),
+            )
+        };
+        // Judged from the last pose taken, unless the server has put the
+        // part somewhere else since (a script's move): then from there.
+        let fresh = Motion {
+            at: here,
+            time: now,
+            linear: moving,
+            credit: f32::INFINITY,
+        };
+        let last = walk
+            .and_then(|w| Some((w, w.motion?)))
+            .filter(|(w, m)| w.pending.is_some() || m.at.distance(here) < 1.0)
+            .map_or(fresh, |(_, m)| m);
+        let dt = (now - last.time).max(0.0);
+        let gravity = {
+            let dom = &self.host.server().runtime().world().dom;
+            dom.find_service("Workspace")
+                .and_then(|ws| dom.float_property(ws, "Gravity"))
+                .unwrap_or(196.2)
+        };
+        let rate = match posed {
+            Posed::Character(Some((walk_speed, jump))) => {
+                let k = limits.character_factor;
+                let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).length();
+                let walk_limit = (walk_speed * k + limits.character_slack).max(flat(last.linear));
+                let up = (jump * k + limits.character_slack).max(last.linear.y);
+                let falling = (-last.linear.y).max(0.0)
+                    + gravity * (dt + limits.latency) as f32 * k
+                    + limits.character_slack;
+                let ok = flat(v) <= walk_limit
+                    && v.y <= up
+                    && -v.y <= falling
+                    && spin <= limits.character_max_angular;
+                if !ok {
+                    return None;
+                }
+                walk_limit.max(v.length()).max(last.linear.length()) + limits.character_slack
+            }
+            Posed::Character(None) | Posed::Given { .. } => {
+                let ok = v.length() <= limits.auto_max_speed && spin <= limits.auto_max_angular;
+                let near = match posed {
+                    Posed::Given { owner } => {
+                        to.distance(owner) <= rook_lua::AUTO_RELEASE_RADIUS + limits.reach_slack
+                    }
+                    _ => true,
+                };
+                if !ok || !near {
+                    return None;
+                }
+                limits.auto_max_speed
+            }
+            Posed::Set => {
+                return Some(Motion {
+                    at: to,
+                    time: now,
+                    linear: v,
+                    credit: 0.0,
+                });
+            }
+        };
+        let most = rate * limits.latency as f32 + limits.displacement_slack;
+        let credit = (last.credit.min(most) + rate * dt as f32).min(most);
+        let moved = to.distance(last.at);
+        if moved > credit {
+            return None;
+        }
+        Some(Motion {
+            at: to,
+            time: now,
+            linear: v,
+            credit: credit - moved,
+        })
+    }
+
+    /// What `part` is to client `index`, as its poses go; `None` for what
+    /// it doesn't simulate.
+    fn posed(&self, index: usize, part: InstanceId) -> Option<Posed> {
+        let player = self.clients[index].player;
+        let mut w = self.host.server().runtime().world_mut();
+        let dom = &w.dom;
+        if rook_lua::character_root(dom, player) == Some(part) {
+            let character = dom.ref_property(player, "Character")?;
+            let Some(humanoid) = dom.find_first_child_of_class(character, "Humanoid") else {
+                return Some(Posed::Character(None));
+            };
+            let seated = dom.bool_property(humanoid, "Sit") == Some(true)
+                || dom.ref_property(humanoid, "SeatPart").is_some();
+            if seated {
+                return Some(Posed::Character(None));
+            }
+            let walk = dom.float_property(humanoid, "WalkSpeed").unwrap_or(16.0);
+            let gravity = (dom.find_service("Workspace"))
+                .and_then(|ws| dom.float_property(ws, "Gravity"))
+                .unwrap_or(196.2);
+            let jump = if dom.bool_property(humanoid, "UseJumpPower") == Some(false) {
+                let h = dom.float_property(humanoid, "JumpHeight").unwrap_or(7.2);
+                (2.0 * gravity * h.max(0.0)).sqrt()
+            } else {
+                dom.float_property(humanoid, "JumpPower").unwrap_or(50.0)
+            };
+            return Some(Posed::Character(Some((walk.max(0.0), jump.max(0.0)))));
+        }
+        if rook_lua::automatic_owner(&mut w, part) == Some(player) {
+            drop(w);
+            let owner = self.character_position(index)?;
+            return Some(Posed::Given { owner });
+        }
+        (rook_lua::network_owner(&mut w, part) == Some(player)).then_some(Posed::Set)
     }
 
     /// How an input viewer wants its character to move: `move` is a world

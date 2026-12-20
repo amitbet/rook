@@ -109,6 +109,10 @@ pub enum Command {
 /// or inside it: a character's model, or a part a script set the owner of.
 /// The instances are sorted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The instances are sorted: a part stands for its own assembly (exactly
+/// the assembly it's in, as ownership goes), any other instance (a
+/// character's model) for the assemblies of the parts under it.
 pub enum Authority {
     /// Every one but those of these instances, which clients simulate and
     /// send (a server).
@@ -136,9 +140,14 @@ impl Authority {
             return !inside;
         }
         let owned = parts.into_iter().any(|part| {
-            let mut cur = Some(part);
+            if models.binary_search(&part).is_ok() {
+                return true;
+            }
+            // A part named stands for its own assembly only: not for
+            // another one parented under it without a joint.
+            let mut cur = dom.parent(part);
             while let Some(c) = cur {
-                if models.binary_search(&c).is_ok() {
+                if models.binary_search(&c).is_ok() && !dom.is_a(c, "BasePart") {
                     return true;
                 }
                 cur = dom.parent(c);
@@ -393,13 +402,18 @@ impl Physics {
             .is_some_and(|h| !self.bodies[&h].asm.anchored && !self.bodies[&h].remote)
     }
 
-    /// The parts of each unanchored assembly in the world (simulated here
-    /// or by a client), its root first, in no order.
-    pub fn loose_assemblies(&self) -> Vec<Vec<InstanceId>> {
+    /// Each unanchored assembly in the world (simulated here or by a
+    /// client), in no order.
+    pub fn loose_assemblies(&self) -> impl Iterator<Item = &Assembly> {
         (self.bodies.values())
             .filter(|b| !b.asm.anchored)
-            .map(|b| b.asm.members.iter().map(|m| m.part).collect())
-            .collect()
+            .map(|b| &b.asm)
+    }
+
+    /// The unanchored assembly whose root is `root`, if there is one.
+    pub fn loose_assembly(&self, root: InstanceId) -> Option<&Assembly> {
+        let asm = &self.bodies.get(&self.body_of(root)?)?.asm;
+        (!asm.anchored && asm.root() == root).then_some(asm)
     }
 
     /// The body of `part`'s assembly; a static part has none.

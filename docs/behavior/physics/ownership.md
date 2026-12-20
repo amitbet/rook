@@ -72,7 +72,8 @@ The API (Studio 0.747, 2026-11-15):
   (a character's ownership turned back to automatic is its player's at
   once, where Studio waits a moment), and the engine gives each other
   loose assembly (unanchored, not welded to an anchored part, no script's
-  setting) to the player whose character is nearest, within
+  setting, no part of it in a model with a Humanoid) to the player whose
+  character is nearest, within
   `rook_lua::AUTO_OWNERSHIP_RADIUS` (60 studs) of one of its parts, before
   each server physics step (`rook_lua::assign_automatic`). The owner keeps
   it for at least `AUTO_MIN_HOLD` (0.5 s); after that another character
@@ -80,7 +81,11 @@ The API (Studio 0.747, 2026-11-15):
   takes it back once its owner's character is beyond
   `AUTO_RELEASE_RADIUS` (80 studs), so one at the edge of reach, or between
   two players, doesn't change hands every frame. A player that leaves, or
-  whose character a script gave away, gives its parts up at once.
+  whose character a script gave away, gives its parts up at once. A
+  player is given at most `AUTO_MAX_ASSEMBLIES` (192) at once, those it
+  holds first, then the nearest; the rest stay the server's. A host that
+  doesn't believe a client's move of one (`rook_lua::revoke_automatic`)
+  takes it back for `AUTO_REVOKE_TIME` (3 s).
   `GetNetworkOwner` answers the player; `GetNetworkOwnershipAuto` stays
   true; a script's `SetNetworkOwner` takes the assembly out of automatic
   ownership until `SetNetworkOwnershipAuto`.
@@ -92,6 +97,9 @@ The API (Studio 0.747, 2026-11-15):
   Humanoids are driven where they're simulated (Roblox hands those over
   too). A session's host may say a client takes no parts
   (`ServerHost::set_takes_parts`), for one that can't simulate them.
+- Authority follows assemblies exactly: a part a client owns stands for
+  its own assembly, not for another assembly parented under it without a
+  joint; only a character's model stands for everything under it.
 - A client taking an assembly over picks it up from the server's newest
   update, where it was and as fast as it moved, not from the pose it was
   showing a little behind (`Physics::take_up_newest`); the frames the

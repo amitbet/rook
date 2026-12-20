@@ -74,18 +74,50 @@ pub struct AutoOwner {
     pub parts: Vec<InstanceId>,
 }
 
+/// The most assemblies the engine gives one player at once: a client sends
+/// a pose for each it moves, and a host may cap how many it takes (the
+/// hosted server takes 256 besides the character), so this leaves room
+/// for those a script sets. The nearest go first; the rest stay the
+/// server's.
+pub const AUTO_MAX_ASSEMBLIES: usize = 192;
+/// How long the server keeps an assembly it took back from a client that
+/// moved it implausibly ([`revoke_automatic`]), in seconds.
+pub const AUTO_REVOKE_TIME: f64 = 3.0;
+
+/// Buffers [`assign_automatic`] reuses from step to step.
+#[derive(Debug, Default)]
+pub struct AutoScratch {
+    owners: FxHashMap<InstanceId, AutoOwner>,
+    picks: Vec<Pick>,
+    counts: Vec<(InstanceId, usize)>,
+}
+
+/// An assembly's next owner, before each player's budget.
+#[derive(Debug)]
+struct Pick {
+    root: InstanceId,
+    player: InstanceId,
+    since: f64,
+    /// Kept by its owner (these go first), and how far it is from them.
+    kept: bool,
+    distance: f32,
+}
+
 /// Give each loose assembly to the player whose character is nearest,
 /// within [`AUTO_OWNERSHIP_RADIUS`], and take it back for the server when
 /// nobody is near: Roblox's automatic ownership, for assemblies no script
 /// set an owner of. Not characters (their players own them), and not
-/// another model with a Humanoid (an NPC: its Humanoid is driven where it's
-/// simulated, so the server keeps it; Approximation, Roblox hands those
-/// over too). A server runs it before each physics step.
+/// one with a part in another model with a Humanoid (an NPC, or anything
+/// welded to a character: a Humanoid is driven where it's simulated, so
+/// the server keeps it; Approximation, Roblox hands NPCs over too). At
+/// most [`AUTO_MAX_ASSEMBLIES`] per player. A server runs it before each
+/// physics step.
 pub fn assign_automatic(w: &mut World) {
     if w.is_client {
         return;
     }
     let now = w.scheduler.now();
+    w.auto_revoked.retain(|_, until| *until > now);
     let manual: FxHashSet<InstanceId> = (w.physics.network_settings(&w.dom).into_iter())
         .map(|(p, _)| p)
         .collect();
@@ -102,63 +134,149 @@ pub fn assign_automatic(w: &mut World) {
             Some((p, w.dom.cframe_property(root, "CFrame")?.position))
         })
         .collect();
-    let old = std::mem::take(&mut w.auto_owners);
+    let mut scratch = std::mem::take(&mut w.auto_scratch);
+    let mut old = std::mem::replace(&mut w.auto_owners, std::mem::take(&mut scratch.owners));
     w.auto_by_part.clear();
-    if candidates.is_empty() {
-        return;
+    scratch.picks.clear();
+    if !candidates.is_empty() {
+        for asm in w.physics.loose_assemblies() {
+            if let Some(pick) = pick(w, asm, &candidates, &manual, &old, now) {
+                scratch.picks.push(pick);
+            }
+        }
     }
-    let mut owners = FxHashMap::default();
-    for parts in w.physics.loose_assemblies() {
-        let root = parts[0];
-        if parts.iter().any(|p| manual.contains(p)) || in_humanoid_model(w, root) {
+    // Each player's budget: what they keep first, then the nearest.
+    scratch
+        .picks
+        .sort_unstable_by(|a, b| b.kept.cmp(&a.kept).then(a.distance.total_cmp(&b.distance)));
+    scratch.counts.clear();
+    for pick in scratch.picks.drain(..) {
+        let count = match scratch.counts.iter_mut().find(|(p, _)| *p == pick.player) {
+            Some((_, n)) => n,
+            None => {
+                scratch.counts.push((pick.player, 0));
+                &mut scratch.counts.last_mut().expect("pushed").1
+            }
+        };
+        if *count >= AUTO_MAX_ASSEMBLIES {
             continue;
         }
-        let positions: Vec<glam::Vec3> = (parts.iter())
-            .filter_map(|&p| Some(w.dom.cframe_property(p, "CFrame")?.position))
-            .collect();
-        let distance = |at: glam::Vec3| {
-            (positions.iter())
-                .map(|p| p.distance(at))
-                .fold(f32::INFINITY, f32::min)
+        *count += 1;
+        let Some(asm) = w.physics.loose_assembly(pick.root) else {
+            continue;
         };
-        let nearest = (candidates.iter())
-            .map(|&(p, at)| (p, distance(at)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let previous = old
-            .get(&root)
-            .and_then(|o| Some((o, candidates.iter().find(|(p, _)| *p == o.player)?.1)));
-        let owner = match (previous, nearest) {
-            (Some((o, at)), Some((p, d))) => {
-                let held = now - o.since >= AUTO_MIN_HOLD;
-                let theirs = distance(at);
-                if !held || (theirs <= AUTO_RELEASE_RADIUS && d + AUTO_SWITCH_MARGIN >= theirs) {
-                    Some((o.player, o.since))
-                } else if d <= AUTO_OWNERSHIP_RADIUS && p != o.player {
-                    Some((p, now))
-                } else if theirs <= AUTO_RELEASE_RADIUS {
-                    Some((o.player, o.since))
-                } else {
-                    None
-                }
-            }
-            (None, Some((p, d))) if d <= AUTO_OWNERSHIP_RADIUS => Some((p, now)),
-            _ => None,
-        };
-        if let Some((player, since)) = owner {
-            for &p in &parts {
-                w.auto_by_part.insert(p, player);
-            }
-            owners.insert(
-                root,
-                AutoOwner {
-                    player,
-                    since,
-                    parts,
-                },
-            );
+        let mut parts = old.remove(&pick.root).map(|o| o.parts).unwrap_or_default();
+        parts.clear();
+        parts.extend(asm.members.iter().map(|m| m.part));
+        for &p in &parts {
+            w.auto_by_part.insert(p, pick.player);
         }
+        w.auto_owners.insert(
+            pick.root,
+            AutoOwner {
+                player: pick.player,
+                since: pick.since,
+                parts,
+            },
+        );
     }
-    w.auto_owners = owners;
+    old.clear();
+    scratch.owners = old;
+    w.auto_scratch = scratch;
+}
+
+/// Who `asm` goes to next, if anyone: the nearest character within reach,
+/// unless its owner keeps it (see the constants).
+fn pick(
+    w: &World,
+    asm: &Assembly,
+    candidates: &[(InstanceId, glam::Vec3)],
+    manual: &FxHashSet<InstanceId>,
+    old: &FxHashMap<InstanceId, AutoOwner>,
+    now: f64,
+) -> Option<Pick> {
+    let root = asm.root();
+    let root_cf = w.dom.cframe_property(root, "CFrame")?;
+    // A sphere around the members' places: most assemblies are far from
+    // every character, and that's all they cost.
+    let reach = (asm.members.iter())
+        .map(|m| m.offset.position.length())
+        .fold(0.0, f32::max);
+    let within = AUTO_RELEASE_RADIUS + reach;
+    let near = |at: glam::Vec3| root_cf.position.distance_squared(at) <= within * within;
+    if !candidates.iter().any(|&(_, at)| near(at)) || w.auto_revoked.contains_key(&root) {
+        return None;
+    }
+    if (asm.members.iter()).any(|m| manual.contains(&m.part) || in_humanoid_model(w, m.part)) {
+        return None;
+    }
+    let distance = |at: glam::Vec3| {
+        (asm.members.iter())
+            .map(|m| (root_cf * m.offset).position.distance_squared(at))
+            .fold(f32::INFINITY, f32::min)
+            .sqrt()
+    };
+    let (p, d) = (candidates.iter())
+        .filter(|&&(_, at)| near(at))
+        .map(|&(p, at)| (p, distance(at)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let previous = old
+        .get(&root)
+        .and_then(|o| Some((o, candidates.iter().find(|(p, _)| *p == o.player)?.1)));
+    let (player, since, kept, distance) = match previous {
+        Some((o, at)) => {
+            let held = now - o.since >= AUTO_MIN_HOLD;
+            let theirs = distance(at);
+            if !held || (theirs <= AUTO_RELEASE_RADIUS && d + AUTO_SWITCH_MARGIN >= theirs) {
+                (o.player, o.since, true, theirs)
+            } else if d <= AUTO_OWNERSHIP_RADIUS && p != o.player {
+                (p, now, false, d)
+            } else if theirs <= AUTO_RELEASE_RADIUS {
+                (o.player, o.since, true, theirs)
+            } else {
+                return None;
+            }
+        }
+        None if d <= AUTO_OWNERSHIP_RADIUS => (p, now, false, d),
+        None => return None,
+    };
+    Some(Pick {
+        root,
+        player,
+        since,
+        kept,
+        distance,
+    })
+}
+
+/// Take `part`'s assembly back from the player the engine gave it to, for
+/// [`AUTO_REVOKE_TIME`]: its client moved it in a way the host doesn't
+/// believe. Returns whether it was automatically owned.
+pub fn revoke_automatic(w: &mut World, part: InstanceId) -> bool {
+    if w.auto_by_part.remove(&part).is_none() {
+        return false;
+    }
+    let root = (w.auto_owners.iter())
+        .find(|(_, o)| o.parts.contains(&part))
+        .map(|(&r, _)| r);
+    if let Some(root) = root
+        && let Some(owner) = w.auto_owners.remove(&root)
+    {
+        for p in &owner.parts {
+            w.auto_by_part.remove(p);
+        }
+        let until = w.scheduler.now() + AUTO_REVOKE_TIME;
+        w.auto_revoked.insert(root, until);
+    }
+    true
+}
+
+/// The player the engine gave `part`'s assembly to, if it did (and no
+/// script has set its owner since).
+pub fn automatic_owner(w: &mut World, part: InstanceId) -> Option<InstanceId> {
+    let owner = *w.auto_by_part.get(&part)?;
+    (w.client_players.contains(&owner) && w.physics.network_setting(&w.dom, part).is_none())
+        .then_some(owner)
 }
 
 /// Whether `part` is in a model with a Humanoid (a character or an NPC).
