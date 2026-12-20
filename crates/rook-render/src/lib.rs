@@ -41,7 +41,7 @@ use gpu::pool::{GpuMesh, MeshPool};
 use gpu::*;
 
 pub use renderer::Renderer;
-pub use window_surface::WindowSurface;
+pub use window_surface::{WindowSurface, fit_texture};
 
 /// The shadow map's depth, and the main pass's where the device has no
 /// stencil to go with it (`main_depth_format`).

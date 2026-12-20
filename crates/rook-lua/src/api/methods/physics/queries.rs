@@ -289,7 +289,7 @@ fn overlap_params(a: &Args, i: usize) -> ApiResult<Params> {
 
 fn ret_hit(lua: &Lua, hit: Option<Hit>) -> ApiResult<Outcome> {
     match hit {
-        Some(h) => Outcome::ret(lua, LRaycastResult(h)),
+        Some(h) => Outcome::ret(lua, LRaycastResult::push(lua, h)?),
         None => Outcome::ret(lua, LuaValue::Nil),
     }
 }

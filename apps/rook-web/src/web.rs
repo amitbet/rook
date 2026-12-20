@@ -22,13 +22,13 @@ use std::sync::Once;
 
 use rook_dom::InstanceId;
 use rook_engine::{InputEvent, MouseLock, Options, console};
-use rook_render::WindowSurface;
+use rook_render::{WindowSurface, fit_texture as fit};
 use rook_scene::{Installed, SceneCache};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent, WheelEvent};
 
-use crate::input::{Held, fit, wheel_steps};
+use crate::input::{Held, wheel_steps};
 use crate::net::{Event, Traffic};
 use crate::play::Play;
 use crate::socket::{Connection, Polled, Socket};
@@ -151,10 +151,21 @@ struct App {
     game: Option<Game>,
     /// The hosted server, when the game is played on one.
     connection: Option<Connection>,
-    /// Joins again since the last that worked.
+    /// Joins again since the session was last stable ([`STABLE_MS`]).
     rejoins: u32,
-    /// A close asked to join again; the frame loop starts it.
-    rejoin_wanted: bool,
+    /// When the session last joined, until it has been up for
+    /// [`STABLE_MS`].
+    joined_at: Option<f64>,
+    /// A close asked to join again: the frame loop (or the background
+    /// step) starts it, for the connection of this generation.
+    rejoin_wanted: Option<u64>,
+    /// Counts connections: every connect, disconnect, rejoin and the
+    /// end of the page start a new one, so work still pending for an
+    /// older one (a `reopen` that resolves late) sees it's stale.
+    generation: u64,
+    /// `performance.now()` when the frame loop last ran a frame: the
+    /// background step ([`run_background`]) runs when it hasn't lately.
+    last_frame: f64,
     /// Chat and presence lines the page hasn't shown yet.
     chat: Vec<String>,
     /// The page's DOM listeners, removed with it.
@@ -198,6 +209,17 @@ struct Game {
 /// each.
 const REJOINS: u32 = 5;
 const REJOIN_WAIT_MS: i32 = 1000;
+
+/// How long a session must stay joined before the rejoin budget starts
+/// over: a server that welcomes then drops the client at once would
+/// otherwise have it join again forever.
+const STABLE_MS: f64 = 10_000.0;
+
+/// How often the session is read while the frame loop doesn't run (a
+/// hidden tab, which gets no animation frames; the GPU being made
+/// again), and how long without a frame counts as that.
+const BACKGROUND_MS: i32 = 1000;
+const NO_FRAMES_MS: f64 = 500.0;
 
 /// The game in a page: made by [`RookWeb::start`], which keeps drawing
 /// it into the canvas until the page closes.
@@ -251,18 +273,12 @@ fn canvas_scale(canvas: &HtmlCanvasElement) -> f32 {
 /// the GPU allows.
 async fn make_surface(canvas: &HtmlCanvasElement) -> Result<WindowSurface, String> {
     let (width, height) = shown_size(canvas);
-    canvas.set_width(width);
-    canvas.set_height(height);
     let target = wgpu::SurfaceTarget::Canvas(canvas.clone());
+    // `create` fits the size to the GPU before it first configures the
+    // surface, which sizes the canvas to match.
     let mut surface = WindowSurface::create(target, width, height, true)
         .await
         .map_err(|e| e.to_string())?;
-    let (fit_w, fit_h) = fit(width, height, surface.max_size());
-    if (fit_w, fit_h) != (width, height) {
-        canvas.set_width(fit_w);
-        canvas.set_height(fit_h);
-        surface.resize(fit_w, fit_h);
-    }
     // Per-stage GPU timings read the clock a dozen times a frame, and
     // each read crosses into JavaScript; the page shows frame times only.
     surface.renderer_mut().set_stage_timing(false);
@@ -305,7 +321,10 @@ impl RookWeb {
             game: None,
             connection: None,
             rejoins: 0,
-            rejoin_wanted: false,
+            joined_at: None,
+            rejoin_wanted: None,
+            generation: 0,
+            last_frame: now_ms(),
             chat: Vec::new(),
             listeners: Vec::new(),
             disposed: false,
@@ -324,6 +343,7 @@ impl RookWeb {
         let listeners = listen(&app, &canvas)?;
         app.borrow_mut().listeners = listeners;
         run_frames(app.clone());
+        run_background(app.clone());
         Ok(RookWeb { app })
     }
 
@@ -332,9 +352,7 @@ impl RookWeb {
     /// let go. The canvas stays the page's; nothing else works after.
     pub fn dispose(&self) {
         let mut app = self.app.borrow_mut();
-        if let Some(connection) = app.connection.take() {
-            connection.socket.close();
-        }
+        app.leave();
         app.game = None;
         app.audio = None;
         app.listeners.clear();
@@ -358,7 +376,7 @@ impl RookWeb {
     /// Play the sample world in Play mode, its server in the page.
     pub fn play_local(&self) -> Result<(), JsValue> {
         let mut app = self.app.borrow_mut();
-        app.connection = None;
+        app.leave();
         let load_start = now_ms();
         let play = crate::play_sample(&app.options).map_err(js_error)?;
         app.begin(play);
@@ -369,33 +387,47 @@ impl RookWeb {
         Ok(())
     }
 
-    /// Play on a hosted server through `socket`, an open WebSocket to its
-    /// `/play` (the DynApp wrapper's `appShell.servers.websocket`), as
-    /// `name`. `reopen`, if given, is `() => Promise<WebSocket>` opening
-    /// another socket to the same server: the page joins again through it
-    /// when the server asks (the world was replaced, or the client fell
-    /// behind). The game starts once the server's world arrives;
-    /// [`status`](Self::status) says how joining goes.
+    /// Play on a hosted server through `socket`, an open socket to its
+    /// `/play` (the DynApp wrapper's `appShell.servers.websocket`: a
+    /// `WebSocket`, or anything with its `send`, `close` and
+    /// `addEventListener`), as `name`. `reopen`, if given, is
+    /// `() => Promise<socket>` opening another socket to the same server:
+    /// the page joins again through it when the server asks (the world
+    /// was replaced, or the client fell behind); a `reopen` that rejects
+    /// ends the connection. Whatever the page was connected to is left
+    /// first ([`disconnect`](Self::disconnect)). The game starts once the
+    /// server's world arrives; [`status`](Self::status) says how joining
+    /// goes.
     pub fn connect(
         &self,
-        socket: web_sys::WebSocket,
+        socket: &JsValue,
         name: String,
         reopen: Option<js_sys::Function>,
     ) -> Result<(), JsValue> {
-        let socket = Socket::attach(socket)?;
         let mut app = self.app.borrow_mut();
-        // Another server (or the same again): the old socket closes, its
-        // world goes, and the new one's Joined builds the next.
-        if let Some(old) = app.connection.take() {
-            old.socket.close();
-        }
-        app.release_all();
-        app.events.clear();
+        app.leave();
         app.game = None;
-        app.rejoins = 0;
+        let socket = match Socket::attach(socket.clone()) {
+            Ok(socket) => socket,
+            Err(e) => {
+                crate::socket::close_socket(socket, None);
+                return Err(e);
+            }
+        };
         app.status = Some(format!("Joining as {name}…"));
         app.connection = Some(Connection::new(socket, name, reopen));
         Ok(())
+    }
+
+    /// Leave the hosted server, keeping the GPU and the page's game
+    /// ready for the next [`connect`](Self::connect): the socket closes,
+    /// the world and the status go, and a join again still pending is
+    /// called off (a socket its `reopen` opens late is closed unused).
+    pub fn disconnect(&self) {
+        let mut app = self.app.borrow_mut();
+        app.leave();
+        app.game = None;
+        app.status = None;
     }
 
     /// Say `text` in chat (to everyone on a hosted server; in the page's
@@ -599,9 +631,7 @@ fn run_frames(app: Rc<RefCell<App>>) {
             return;
         }
         let broken = app.borrow_mut().frame(now);
-        if std::mem::take(&mut app.borrow_mut().rejoin_wanted) {
-            wasm_bindgen_futures::spawn_local(rejoin(app.clone()));
-        }
+        start_rejoin(&app);
         match broken {
             None => {
                 if let Some(f) = next.borrow().as_ref() {
@@ -617,6 +647,50 @@ fn run_frames(app: Rc<RefCell<App>>) {
     }));
     if let Some(f) = tick.borrow().as_ref() {
         request_frame(f);
+    }
+}
+
+/// Start joining again, if a close asked to.
+fn start_rejoin(app: &Rc<RefCell<App>>) {
+    let wanted = app.borrow_mut().rejoin_wanted.take();
+    if let Some(generation) = wanted {
+        wasm_bindgen_futures::spawn_local(rejoin(app.clone(), generation));
+    }
+}
+
+/// Keep the session going while the frame loop doesn't run: a hidden tab
+/// gets no animation frames, but the server keeps sending, and a session
+/// that isn't read would queue it all (until [`Arrivals`] gives up on it)
+/// and miss its own replies. A timer steps the game without drawing it,
+/// as often as the browser lets a hidden tab's timers run.
+///
+/// [`Arrivals`]: crate::net::Arrivals
+fn run_background(app: Rc<RefCell<App>>) {
+    let interval: Rc<RefCell<Option<i32>>> = Rc::default();
+    let handle = interval.clone();
+    let tick = Closure::<dyn FnMut()>::new(move || {
+        if app.borrow().disposed {
+            if let (Some(window), Some(id)) = (web_sys::window(), handle.borrow_mut().take()) {
+                window.clear_interval_with_handle(id);
+            }
+            return;
+        }
+        let now = now_ms();
+        let idle = now - app.borrow().last_frame > NO_FRAMES_MS;
+        if idle {
+            app.borrow_mut().step(now);
+            start_rejoin(&app);
+        }
+    });
+    if let Some(window) = web_sys::window()
+        && let Ok(id) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            BACKGROUND_MS,
+        )
+    {
+        *interval.borrow_mut() = Some(id);
+        // The interval holds it until the page is disposed.
+        tick.forget();
     }
 }
 
@@ -637,6 +711,10 @@ async fn recover(app: Rc<RefCell<App>>, why: String) {
         if a.recoveries > RECOVERIES {
             let message = format!("Rook stopped drawing: {why}. Reload the page to start again.");
             web_sys::console::error_1(&message.clone().into());
+            // Nothing will show the game again: leave the server rather
+            // than stay in its world unseen.
+            a.leave();
+            a.game = None;
             a.status = Some(message);
             return;
         }
@@ -671,43 +749,75 @@ async fn recover(app: Rc<RefCell<App>>, why: String) {
 }
 
 /// Join the hosted server again through a new socket (the connection's
-/// `reopen`), after a close that asked for it: up to [`REJOINS`] times
-/// in a row, then the page says it was disconnected.
-async fn rejoin(app: Rc<RefCell<App>>) {
+/// `reopen`), after a close that asked for it, if the connection is
+/// still `generation` (nothing connected, disconnected or joined again
+/// since): up to [`REJOINS`] times before a session stays joined for
+/// [`STABLE_MS`], then the page says it was disconnected. A `reopen`
+/// that fails, or opens something that isn't a socket, ends the
+/// connection: the wrapper rejects it when the connection was replaced
+/// on its side, and trying again wouldn't help either way.
+async fn rejoin(app: Rc<RefCell<App>>, generation: u64) {
     let (reopen, name) = {
         let mut a = app.borrow_mut();
+        if a.generation != generation {
+            return;
+        }
         let Some(connection) = a.connection.as_ref() else {
             return;
         };
-        let (reopen, name) = (connection.reopen.clone(), connection.name.clone());
+        let Some(reopen) = connection.reopen.clone() else {
+            return;
+        };
+        let name = connection.name.clone();
         a.rejoins += 1;
         if a.rejoins > REJOINS {
+            a.leave();
             a.status = Some("Disconnected: couldn't join again. Reload the page to retry.".into());
-            a.connection = None;
             return;
         }
         (reopen, name)
     };
-    let Some(reopen) = reopen else {
-        return;
-    };
     sleep_ms(REJOIN_WAIT_MS).await;
+    if app.borrow().generation != generation {
+        return;
+    }
     let opened = match reopen.call0(&JsValue::NULL) {
-        Ok(promise) => wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await,
+        Ok(promise) => match promise.dyn_into::<js_sys::Promise>() {
+            Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await,
+            Err(socket) => Ok(socket),
+        },
         Err(e) => Err(e),
     };
-    let socket = opened.and_then(JsCast::dyn_into::<web_sys::WebSocket>);
-    match socket.and_then(Socket::attach) {
+    let mut guard = app.borrow_mut();
+    let a = &mut *guard;
+    if a.generation != generation {
+        // Connected elsewhere (or disconnected) meanwhile: this socket is
+        // nobody's.
+        if let Ok(socket) = &opened {
+            crate::socket::close_socket(socket, None);
+        }
+        return;
+    }
+    let attached = opened.and_then(|socket| {
+        Socket::attach(socket.clone()).inspect_err(|_| crate::socket::close_socket(&socket, None))
+    });
+    match attached {
         Ok(socket) => {
-            let mut a = app.borrow_mut();
             if let Some(connection) = a.connection.take() {
-                connection.socket.close();
+                a.generation += 1;
+                a.status = Some(format!("Joining again as {name}…"));
                 a.connection = Some(Connection::new(socket, name, connection.reopen));
             }
         }
         Err(e) => {
-            web_sys::console::warn_1(&format!("Rook: couldn't open a socket again: {e:?}").into());
-            app.borrow_mut().rejoin_wanted = true;
+            let why = e
+                .dyn_ref::<js_sys::Error>()
+                .map(|e| String::from(e.message()))
+                .or_else(|| e.as_string())
+                .unwrap_or_else(|| format!("{e:?}"));
+            web_sys::console::warn_1(&format!("Rook: couldn't open a socket again: {why}").into());
+            a.leave();
+            a.status = Some(format!("Disconnected: couldn't join again ({why})."));
         }
     }
 }
@@ -763,13 +873,13 @@ impl App {
                 match crate::play_remote(link, &joined, &self.options) {
                     Ok(play) => {
                         self.begin(play);
-                        self.rejoins = 0;
+                        self.joined_at = Some(now_ms());
                         self.status = None;
                         self.chat.push(format!("Joined as {name}"));
                     }
                     Err(e) => {
+                        self.leave();
                         self.status = Some(format!("Couldn't start the game: {e}"));
-                        self.connection = None;
                     }
                 }
             }
@@ -788,39 +898,53 @@ impl App {
             Event::Error(why) => {
                 web_sys::console::warn_1(&format!("Rook server: {why}").into());
                 if self.game.is_none() {
+                    self.leave();
                     self.status = Some(format!("The server refused: {why}"));
-                    self.connection = None;
                 } else {
                     self.chat.push(format!("[server] {why}"));
                 }
             }
             Event::Incompatible(why) => {
                 web_sys::console::warn_1(&format!("Rook: {why}").into());
+                self.leave();
                 self.status = Some(why);
-                self.game = None;
-                if let Some(connection) = self.connection.take() {
-                    connection.socket.close();
-                }
             }
             Event::Closed { code, reason } => {
                 self.game = None;
+                self.joined_at = None;
                 self.release_all();
                 self.events.clear();
                 let can_rejoin = self.connection.as_ref().is_some_and(|c| c.reopen.is_some());
                 if crate::net::rejoins(code) && can_rejoin {
                     self.status = Some(format!("Joining again ({code} {reason})…"));
-                    self.rejoin_wanted = true;
+                    self.rejoin_wanted = Some(self.generation);
                 } else {
                     let why = if reason.is_empty() {
                         format!("code {code}")
                     } else {
                         format!("{code} {reason}")
                     };
+                    self.leave();
                     self.status = Some(format!("Disconnected ({why})."));
-                    self.connection = None;
                 }
             }
         }
+    }
+
+    /// Leave the hosted server, if the page is on one: the socket closes,
+    /// the world goes, and anything pending for the connection (a join
+    /// again) is now stale. The status stays for the caller to set.
+    fn leave(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.socket.close();
+            self.game = None;
+        }
+        self.generation += 1;
+        self.rejoin_wanted = None;
+        self.rejoins = 0;
+        self.joined_at = None;
+        self.release_all();
+        self.events.clear();
     }
 
     /// Queue `event` for the next frame, unless it releases what the game
@@ -852,30 +976,12 @@ impl App {
             return Some(why);
         }
         let start = now_ms();
-        // `Play::advance` keeps a long gap (a hidden tab) to a few steps.
-        let dt = self
-            .last
-            .map_or(crate::link::STEP, |last| ((now - last) / 1000.0).max(0.0));
         let interval = self.last.map_or(0.0, |last| now - last);
-        self.last = Some(now);
-
+        self.last_frame = start;
         self.follow_size();
-        self.poll_connection();
-        let Some(game) = &mut self.game else {
-            // Nothing plays yet: the canvas keeps what it last showed.
-            self.events.clear();
+        if !self.step(now) {
             return None;
-        };
-        for event in self.events.drain(..) {
-            game.play.input(event);
         }
-        let dt = dt.min(crate::link::MAX_FRAME);
-        self.clock += dt;
-        game.play.advance(dt);
-        for event in game.play.take_events() {
-            self.heard_event(event);
-        }
-        self.print_logs();
         self.follow_mouse_lock();
         self.play_sound();
 
@@ -894,6 +1000,37 @@ impl App {
 
         self.note_stats(now, now_ms() - start, interval, traffic);
         None
+    }
+
+    /// Step the game to `now` without drawing it: the connection, input,
+    /// the game and what it heard. False while nothing plays.
+    fn step(&mut self, now: f64) -> bool {
+        // `Play::advance` keeps a long gap (a hidden tab) to a few steps.
+        let dt = self
+            .last
+            .map_or(crate::link::STEP, |last| ((now - last) / 1000.0).max(0.0));
+        self.last = Some(now);
+        if self.joined_at.is_some_and(|at| now_ms() - at >= STABLE_MS) {
+            self.joined_at = None;
+            self.rejoins = 0;
+        }
+        self.poll_connection();
+        let Some(game) = &mut self.game else {
+            // Nothing plays yet: the canvas keeps what it last showed.
+            self.events.clear();
+            return false;
+        };
+        for event in self.events.drain(..) {
+            game.play.input(event);
+        }
+        let dt = dt.min(crate::link::MAX_FRAME);
+        self.clock += dt;
+        game.play.advance(dt);
+        for event in game.play.take_events() {
+            self.heard_event(event);
+        }
+        self.print_logs();
+        self.game.is_some()
     }
 
     /// Tell the audio device what the game hears now.

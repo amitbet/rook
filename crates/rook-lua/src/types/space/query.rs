@@ -203,7 +203,7 @@ impl<const OVERLAP: bool> LParams<OVERLAP> {
         clippy::needless_pass_by_value,
         reason = "a method shim hands its arguments over by value"
     )]
-    fn add_to_filter(_: &Lua, ud: &AnyUserData, args: MultiValue) -> ApiResult<()> {
+    fn add_to_filter(lua: &Lua, ud: &AnyUserData, args: MultiValue) -> ApiResult<()> {
         let v = args.front().cloned().unwrap_or(LuaValue::Nil);
         if !matches!(v, LuaValue::Table(_) | LuaValue::UserData(_)) {
             return Err(ScriptError::from("Expected a table or Instance"));
@@ -211,7 +211,20 @@ impl<const OVERLAP: bool> LParams<OVERLAP> {
         let mut list = Vec::new();
         collect(&v, &mut list, 0)?;
         ud.borrow_mut::<Self>()?.0.instances.extend(list);
-        Ok(())
+        Self::hold(lua, ud)
+    }
+
+    /// Hold the instances the params name, as a script's handle to each
+    /// would: while the params live they can hand any of them back
+    /// (`FilterDescendantsInstances`), so none may be collected, its slot
+    /// reused and the params then name the instance that took the slot.
+    fn hold(lua: &Lua, ud: &AnyUserData) -> ApiResult<()> {
+        let ids: Vec<InstanceId> = {
+            let p = &ud.borrow::<Self>()?.0;
+            let lists = [Some(&p.instances), p.exclude.as_ref(), p.include.as_ref()];
+            lists.into_iter().flatten().flatten().copied().collect()
+        };
+        hold_instances(lua, ud, &ids)
     }
 
     fn set(&mut self, key: &str, v: &LuaValue) -> ApiResult<()> {
@@ -319,9 +332,14 @@ impl<const OVERLAP: bool> UserData for LParams<OVERLAP> {
             })
         });
         f.add_meta_field_with("__newindex", |lua| {
-            shim::<Self, ()>(lua, |_, ud, args| {
+            shim::<Self, ()>(lua, |lua, ud, args| {
                 let v = args.get(1).cloned().unwrap_or(LuaValue::Nil);
-                ud.borrow_mut::<Self>()?.set(&key(&args), &v)
+                let key = key(&args);
+                ud.borrow_mut::<Self>()?.set(&key, &v)?;
+                if key.ends_with("Instances") {
+                    Self::hold(lua, ud)?;
+                }
+                Ok(())
             })
         });
     }
@@ -331,6 +349,21 @@ impl<const OVERLAP: bool> UserData for LParams<OVERLAP> {
         m.add_meta_method(MetaMethod::Eq, |_, t, o: UserDataRef<Self>| Ok(t.0 == o.0));
         m.add_meta_method(MetaMethod::ToString, |lua, t, ()| Ok(t.describe(lua)));
     }
+}
+
+/// Keep `ids`' instances while `ud` (a Lua-owned value naming them) lives,
+/// replacing what it held before: each instance's userdata, which the
+/// collector counts as a handle (`Runtime::trim_journal`). Without it, a
+/// value that outlived its instances' handles would name whichever
+/// instance next took a collected one's slot: on wasm32 an instance's
+/// light userdata key is its slot alone (`key_of`).
+pub(crate) fn hold_instances(lua: &Lua, ud: &AnyUserData, ids: &[InstanceId]) -> ApiResult<()> {
+    let held = lua.create_table_with_capacity(ids.len(), 0)?;
+    for &id in ids {
+        held.raw_push(push_instance(lua, id)?)?;
+    }
+    ud.set_user_value(held)?;
+    Ok(())
 }
 
 /// `RaycastResult`, from `Raycast`, `Blockcast` and `Spherecast`.
@@ -347,6 +380,14 @@ fn material_name(value: u32) -> &'static str {
 }
 
 impl LRaycastResult {
+    /// The result as a userdata, which holds its instance
+    /// ([`hold_instances`]).
+    pub(crate) fn push(lua: &Lua, hit: Hit) -> ApiResult<AnyUserData> {
+        let ud = lua.create_userdata(Self(hit))?;
+        hold_instances(lua, &ud, &[hit.part])?;
+        Ok(ud)
+    }
+
     fn get(&self, lua: &Lua, key: &str) -> ApiResult<LuaValue> {
         let h = self.0;
         Ok(match key {

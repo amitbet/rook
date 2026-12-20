@@ -31,7 +31,8 @@ await init();
 const rook = await RookWeb.create(canvas);       // GPU, fonts, input, frame loop
                                                  // rejects with error.name "NoWebGPU"
 const open = () => appShell.servers.websocket({ api: "amit-bet/rook", path: "/play" });
-rook.connect(await open(), "Ann", open);         // socket: open, binaryType arraybuffer
+rook.connect(await open(), "Ann", open);         // socket: open; WebSocket or the Shell's
+// rename, another server, sign-out: rook.disconnect(), then connect again
 // or: rook.play_local();
 setInterval(() => {
   overlay.textContent = rook.status() ?? "";     // joining, refused, disconnected, GPU lost
@@ -43,20 +44,33 @@ chatInput.onchange = () => rook.chat(chatInput.value);
 Nothing reads the page's URL: fonts come from `fonts/` beside the
 module (`import.meta.url`), so a wrapper page can live anywhere.
 `connect` again (another server) closes the old socket, drops its world
-and builds the next from the new `Joined`; `rook.dispose()` closes the
-socket, drops the game, removes the page's listeners, ends the frame
-loop and lets go of the GPU.
+and builds the next from the new `Joined`. `rook.disconnect()` leaves
+the server and keeps the GPU and page for the next `connect`: the
+socket closes, the world and status go, and a join again still pending
+is called off (a socket its `reopen` opens late is closed unused).
+`rook.dispose()` closes the socket, drops the game, removes the page's
+listeners, ends the frame loop and lets go of the GPU.
+
+The socket is taken by its shape: a `WebSocket`, or anything with
+`send`, `close` and `addEventListener` whose events carry `data`, `code`
+and `reason`, as the DynApp Shell's `appShell.servers.websocket()`
+socket does (plain-object events, a read-only `binaryType`, an async
+`send` that rejects when the agent can't send). Binary data may be an
+`ArrayBuffer`, any view of one or a `Blob`; order is kept. A send that
+throws or rejects closes the session as 4002 does (joining again).
 
 A server from before full clients (Rook Server 0.1/0.2) answers the
 join with a viewer's welcome (no `wire`): joining fails at once with
 the status "This Rook Server is too old for Rook Client: update Rook
 Server to 0.3 or later." and the socket closes (no rejoining).
 
-`connect(socket, name, reopen?)`: `reopen` is `() => Promise<WebSocket>`;
+`connect(socket, name, reopen?)`: `reopen` is `() => Promise<socket>`;
 with it, a close the server means as "join again" (4001 world replaced,
-4002 or 1008 fell behind) opens a new socket and joins again (up to five
-times in a row); without it, or on any other close, `status()` says
-disconnected. Also: `traffic()` (`[down, up]` bytes), `frame_stats()`,
+4002 or 1008 fell behind) opens a new socket and joins again: up to five
+times before a session stays joined for 10 s. A `reopen` that rejects
+(the wrapper's "This connection was replaced.") ends the connection
+without retrying. Without `reopen`, or on any other close, `status()`
+says disconnected. Also: `traffic()` (`[down, up]` bytes), `frame_stats()`,
 `character_position()`, `character_position_of(name)`,
 `model_part_positions(model)`, `run_local_script(src)`, `key(code, down)`,
 `audio_heard()`, `lose_device()` (debugging and tests). `RookWeb.start(canvas)`
@@ -70,6 +84,13 @@ of what was held. Enter sends `{"t":"chat","text"}`, Escape cancels.
 
 - **One thread.** Each `requestAnimationFrame` applies the input queued
   since the last frame, steps the game, updates the scene and draws it.
+  A hidden tab gets no frames, so a timer steps the game without
+  drawing whenever frames stop (as often as the browser runs a hidden
+  tab's timers, about once a second): the session keeps reading what
+  the server sends. Its queue is bounded (3600 messages or 256 MiB); a
+  page that stops reading closes the session as 1008 (fell behind), and
+  one that can't draw any more (the GPU gone for good) leaves the
+  server.
   The local server steps at a fixed 60 Hz inside the link; the client
   steps once per drawn frame by the frame's time, as rook-client's live
   Play mode does. Both take the same frame time, capped at 0.1 s (a
@@ -141,10 +162,14 @@ of what was held. Enter sends `{"t":"chat","text"}`, Escape cancels.
   device opened later starts resumed). Sounds load in the background
   (`wait_for_sounds` off), keeping each frame within the loader's
   budget; one large decode still runs to its end in the frame it starts.
+  The module needs no `eval` (a page's CSP may be `script-src 'self'
+  'wasm-unsafe-eval'`): cpal 0.15's WebAudio host found `AudioContext`
+  with `eval`, so `vendor/cpal` reads it as a property instead.
 - **Drawing.** The canvas is `bgra8unorm` (WebGPU offers no sRGB canvas
   format); the frame draws through its sRGB view, so colors encode as
   natively. A canvas shown larger than the GPU's largest texture is
-  drawn smaller and stretched, with mouse positions scaled to match. A
+  drawn smaller and stretched (from the first configure on), with mouse
+  positions scaled to match. A
   lost device (a GPU reset, or `rook.lose_device()`) or a surface with
   no image for 120 frames is made again, up to three times in a row,
   the scene sent afresh while the game keeps its state; then the page
@@ -244,10 +269,19 @@ and its depth format is chosen once at setup.
   aren't supported; log times go through the platform's clock.
 - `rook-render`: the frame draws through an sRGB view of a non-sRGB
   surface format; `WindowSurface::broken` (device lost, or no image for
-  120 frames), `max_size`, `lose_device`; per-stage timing can be
+  120 frames), `max_size`, `lose_device`, `fit_texture` (`create` fits
+  its size to the device before the first configure); per-stage timing can be
   turned off; the depth format is cached. Also fixed: image table growth
   rebuilt its pipelines for the surface's format instead of the frame's.
 - `vendor/mlua`: the heap dump is left out on every WebAssembly target.
+- `vendor/cpal` (0.15.3): the WebAudio host finds `AudioContext` as a
+  property of the global object rather than with `eval` (as cpal 0.16
+  does).
+- `rook-lua`: RaycastParams' and OverlapParams' instance lists and a
+  RaycastResult hold their instances as a script's handle does, so none
+  is collected (and on wasm32, where an instance's key is its slot, the
+  value read back as the instance made in its slot next) while the
+  value lives.
 
 ## Later
 

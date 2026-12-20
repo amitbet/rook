@@ -59,6 +59,147 @@ pub fn rejoins(code: u16) -> bool {
     matches!(code, WORLD_REPLACED | SEND_FAILED | POLICY)
 }
 
+/// The most messages and bytes the page queues for the session before
+/// it gives up on it: the session reads the queue every frame, and while
+/// the page is hidden on a timer, so a queue this long means it stopped
+/// reading (two minutes of 30 Hz batches, or a frame the largest a
+/// `Joined` may be). Unbounded, a stalled page would keep every batch the
+/// server sends until the tab runs out of memory.
+pub const MAX_QUEUED_MESSAGES: usize = 3600;
+pub const MAX_QUEUED_BYTES: usize = MAX_FRAME_BYTES;
+
+/// Why the page closes a session it stopped reading, with [`POLICY`] so
+/// it joins again, as when the agent's own queue overflows.
+pub const FELL_BEHIND: &str = "Rook fell behind the server";
+
+impl Message {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Closed { reason, .. } => reason.len(),
+        }
+    }
+}
+
+/// What the page's socket delivered, put into the [`Inbound`] queue in the
+/// order it arrived, though some of it is read later than the rest: a
+/// socket may deliver binary messages as `Blob`s, which are read
+/// asynchronously, so what follows one waits for it ([`hold`](Self::hold)
+/// and [`fill`](Self::fill)). The queue is bounded
+/// ([`MAX_QUEUED_MESSAGES`]); nothing is queued after the socket closed.
+#[derive(Debug, Default)]
+pub struct Arrivals {
+    inbound: Inbound,
+    /// Messages behind one still being read, oldest first.
+    held: VecDeque<Held>,
+    /// The ticket of `held`'s first entry.
+    first: u64,
+    closed: bool,
+}
+
+/// A message [`Arrivals`] holds back.
+#[derive(Debug)]
+enum Held {
+    /// Still being read.
+    Reading,
+    /// Read: the message, or `None` if it couldn't be.
+    Read(Option<Message>),
+}
+
+/// What [`Arrivals`] did with a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrived {
+    /// Queued (or held behind one being read), or dropped as it came
+    /// after the close.
+    Kept,
+    /// The queue was full: it was emptied and ends with a close
+    /// ([`FELL_BEHIND`]); the socket should be closed too.
+    Overflowed,
+}
+
+impl Arrivals {
+    /// The queue the session reads.
+    pub fn inbound(&self) -> Inbound {
+        self.inbound.clone()
+    }
+
+    /// Whether the queue ends with a close: nothing more is queued.
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Take `message`, which arrived now.
+    pub fn deliver(&mut self, message: Message) -> Arrived {
+        if self.held.is_empty() {
+            self.queue(message)
+        } else {
+            self.held.push_back(Held::Read(Some(message)));
+            Arrived::Kept
+        }
+    }
+
+    /// Note that a message arrived now that is read later: a ticket for
+    /// [`fill`](Self::fill).
+    pub fn hold(&mut self) -> u64 {
+        self.held.push_back(Held::Reading);
+        self.first + self.held.len() as u64 - 1
+    }
+
+    /// The message `ticket` was held for has been read (`None` if it
+    /// couldn't be): it, and what waited behind it, are queued.
+    pub fn fill(&mut self, ticket: u64, message: Option<Message>) -> Arrived {
+        let Some(at) = ticket.checked_sub(self.first) else {
+            return Arrived::Kept;
+        };
+        match self.held.get_mut(at as usize) {
+            Some(slot @ Held::Reading) => *slot = Held::Read(message),
+            _ => return Arrived::Kept,
+        }
+        let mut arrived = Arrived::Kept;
+        while let Some(Held::Read(_)) = self.held.front() {
+            let Some(Held::Read(message)) = self.held.pop_front() else {
+                break;
+            };
+            self.first += 1;
+            // One that couldn't be read is left out: the session then
+            // fails on the gap (a batch it can't apply), as on any bad
+            // frame.
+            if let Some(message) = message
+                && self.queue(message) == Arrived::Overflowed
+            {
+                arrived = Arrived::Overflowed;
+            }
+        }
+        arrived
+    }
+
+    fn queue(&mut self, message: Message) -> Arrived {
+        if self.closed {
+            return Arrived::Kept;
+        }
+        let mut inbound = self.inbound.borrow_mut();
+        let closing = matches!(message, Message::Closed { .. });
+        let bytes: usize = inbound.iter().map(Message::bytes).sum();
+        if !closing
+            && (inbound.len() >= MAX_QUEUED_MESSAGES || bytes + message.bytes() > MAX_QUEUED_BYTES)
+        {
+            inbound.clear();
+            inbound.push_back(Message::Closed {
+                code: POLICY,
+                reason: FELL_BEHIND.to_owned(),
+            });
+            self.closed = true;
+            self.first += self.held.len() as u64;
+            self.held.clear();
+            return Arrived::Overflowed;
+        }
+        self.closed = closing;
+        inbound.push_back(message);
+        Arrived::Kept
+    }
+}
+
 /// What the session tells the page besides the game.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {

@@ -51,7 +51,9 @@ impl WindowSurface {
 
     /// A surface drawing into `window` (a canvas, in a browser), once the
     /// GPU device is there: a browser hands out its adapter and device
-    /// later, and its page can't block waiting for them.
+    /// later, and its page can't block waiting for them. `width` by
+    /// `height` is fitted to the device's largest texture
+    /// ([`fit_texture`]); [`size`](Self::size) says what it came to.
     pub async fn create(
         window: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
@@ -68,8 +70,12 @@ impl WindowSurface {
             .request_device(&Renderer::device_descriptor(&adapter))
             .await
             .map_err(|e| RenderError::Device(e.to_string()))?;
+        // Clamped before the first configure: a surface larger than the
+        // device's largest texture is a validation error, and on the web a
+        // canvas on a large, dense display can be.
+        let (width, height) = fit_texture(width, height, device.limits().max_texture_dimension_2d);
         let mut config = surface
-            .get_default_config(&adapter, width.max(1), height.max(1))
+            .get_default_config(&adapter, width, height)
             .ok_or_else(|| RenderError::Surface("not supported by the adapter".into()))?;
         let caps = surface.get_capabilities(&adapter);
         if let Some(srgb) = caps.formats.iter().find(|f| f.is_srgb()) {
@@ -211,5 +217,32 @@ impl WindowSurface {
         self.renderer.queue.present(frame);
         self.presented = true;
         display
+    }
+}
+
+/// The size to draw a surface `width` by `height` at when the GPU's
+/// textures can be at most `max` on a side: shrunk in proportion to fit
+/// (and a browser stretches a canvas back), never to 0.
+pub fn fit_texture(width: u32, height: u32, max: u32) -> (u32, u32) {
+    let (width, height) = (width.max(1), height.max(1));
+    let longest = width.max(height);
+    if longest <= max {
+        return (width, height);
+    }
+    let scale = f64::from(max) / f64::from(longest);
+    let shrink = |n: u32| ((f64::from(n) * scale).floor() as u32).clamp(1, max);
+    (shrink(width), shrink(height))
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit_texture;
+
+    #[test]
+    fn fits_the_gpu() {
+        assert_eq!(fit_texture(1920, 1080, 8192), (1920, 1080));
+        assert_eq!(fit_texture(16384, 4096, 8192), (8192, 2048));
+        assert_eq!(fit_texture(0, 0, 8192), (1, 1));
+        assert_eq!(fit_texture(100_000, 1, 8192), (8192, 1));
     }
 }

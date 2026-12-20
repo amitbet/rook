@@ -73,20 +73,6 @@ pub fn wheel_steps(delta_y: f64, delta_mode: u32) -> f32 {
     (-notches).clamp(-3.0, 3.0) as f32
 }
 
-/// The size to draw a canvas shown `width` by `height` device pixels at,
-/// when the GPU's textures can be at most `max` on a side: shrunk in
-/// proportion to fit (and the browser stretches it back), never to 0.
-pub fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
-    let (width, height) = (width.max(1), height.max(1));
-    let longest = width.max(height);
-    if longest <= max {
-        return (width, height);
-    }
-    let scale = f64::from(max) / f64::from(longest);
-    let shrink = |n: u32| ((f64::from(n) * scale).floor() as u32).clamp(1, max);
-    (shrink(width), shrink(height))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,13 +115,5 @@ mod tests {
         assert_eq!(wheel_steps(-3.0, 1), 1.0);
         assert_eq!(wheel_steps(1.0, 2), -1.0);
         assert_eq!(wheel_steps(5000.0, 0), -3.0);
-    }
-
-    #[test]
-    fn fits_the_gpu() {
-        assert_eq!(fit(1920, 1080, 8192), (1920, 1080));
-        assert_eq!(fit(16384, 4096, 8192), (8192, 2048));
-        assert_eq!(fit(0, 0, 8192), (1, 1));
-        assert_eq!(fit(100_000, 1, 8192), (8192, 1));
     }
 }

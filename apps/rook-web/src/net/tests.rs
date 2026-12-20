@@ -300,3 +300,70 @@ fn which_closes_rejoin() {
     assert_eq!(join["wire"], wire::VERSION);
     assert_eq!(join["db"].as_str().map(str::len), Some(16));
 }
+
+#[test]
+fn arrivals_keep_their_order_around_one_read_later() {
+    let mut arrivals = Arrivals::default();
+    let inbound = arrivals.inbound();
+    arrivals.deliver(Message::Text("a".into()));
+    let blob = arrivals.hold();
+    arrivals.deliver(Message::Text("c".into()));
+    let unread = arrivals.hold();
+    arrivals.deliver(Message::Closed {
+        code: 1000,
+        reason: String::new(),
+    });
+    assert_eq!(inbound.borrow().len(), 1, "what follows a Blob waits");
+    arrivals.fill(unread, None);
+    assert_eq!(inbound.borrow().len(), 1);
+    arrivals.fill(blob, Some(Message::Binary(vec![2])));
+    let got: Vec<Message> = inbound.borrow_mut().drain(..).collect();
+    assert_eq!(
+        got,
+        [
+            Message::Text("a".into()),
+            Message::Binary(vec![2]),
+            Message::Text("c".into()),
+            Message::Closed {
+                code: 1000,
+                reason: String::new()
+            },
+        ]
+    );
+    assert!(arrivals.closed());
+    arrivals.deliver(Message::Text("late".into()));
+    assert!(
+        inbound.borrow().is_empty(),
+        "nothing queues after the close"
+    );
+}
+
+#[test]
+fn an_unread_queue_closes_the_session_to_join_again() {
+    let mut arrivals = Arrivals::default();
+    let inbound = arrivals.inbound();
+    for _ in 0..MAX_QUEUED_MESSAGES {
+        assert_eq!(arrivals.deliver(Message::Binary(vec![0; 8])), Arrived::Kept);
+    }
+    assert_eq!(
+        arrivals.deliver(Message::Binary(vec![0; 8])),
+        Arrived::Overflowed
+    );
+    let got: Vec<Message> = inbound.borrow_mut().drain(..).collect();
+    assert_eq!(
+        got,
+        [Message::Closed {
+            code: POLICY,
+            reason: FELL_BEHIND.into()
+        }]
+    );
+    assert!(rejoins(POLICY));
+
+    let mut arrivals = Arrivals::default();
+    arrivals.deliver(Message::Binary(vec![0; MAX_QUEUED_BYTES - 1]));
+    assert_eq!(
+        arrivals.deliver(Message::Binary(vec![0; 2])),
+        Arrived::Overflowed,
+        "bytes are bounded too"
+    );
+}

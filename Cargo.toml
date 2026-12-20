@@ -296,5 +296,10 @@ panic = "abort"
 
 # mlua with its heap dump left out on WASI (no tmpfile there): the
 # DynApp-hosted server build (apps/rook-dynapp/README.md).
+# cpal 0.15.3 with its WebAudio host finding AudioContext without `eval`
+# (vendor/cpal/src/host/webaudio/mod.rs), which the web client's
+# Content-Security-Policy refuses; cpal 0.16 does the same, but changes
+# the API the desktop output uses.
 [patch.crates-io]
 mlua = { path = "vendor/mlua" }
+cpal = { path = "vendor/cpal" }

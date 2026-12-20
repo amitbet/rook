@@ -5,6 +5,8 @@ Every release, newest first. How versions are numbered is in
 
 ## [Unreleased]
 
+- Instances in a kept RaycastParams' or OverlapParams' filter, and a kept RaycastResult's `Instance`, stay readable after they're destroyed and every other reference is gone, as in Roblox. Rook could collect them, and in the browser the filter then named whichever instance was made next.
+
 ## [0.8.0] - 2026-12-10
 
 Checked against Roblox 0.744.0.
