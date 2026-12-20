@@ -13,6 +13,9 @@ pub struct Source {
     /// Server instances this client made its own copy of first (by the
     /// client's id), adopted when they're first sent.
     adopted: FxHashMap<InstanceId, InstanceId>,
+    /// The properties [`Source::updates`] has described this call, kept
+    /// between calls so it doesn't allocate each frame.
+    described: rustc_hash::FxHashSet<(InstanceId, PropertyId)>,
 }
 
 impl Source {
@@ -22,6 +25,7 @@ impl Source {
             player,
             echoes: FxHashMap::default(),
             adopted: FxHashMap::default(),
+            described: rustc_hash::FxHashSet::default(),
         }
     }
 
@@ -40,6 +44,12 @@ impl Source {
 
     fn echoed(&self, id: InstanceId, property: PropertyId, value: &Value) -> bool {
         self.echoes.get(&(id, property)) == Some(value)
+    }
+
+    /// [`Source::visible`] for an id from outside the engine (a client's
+    /// message), which may name an instance collected since.
+    pub fn sees(&self, server: &Dom, id: InstanceId) -> bool {
+        server.is_live(id) && self.visible(server, id)
     }
 
     /// Whether `id` and all its ancestors may be seen by this client.
@@ -91,6 +101,13 @@ impl Source {
         let mut out = Vec::new();
         let mut destroyed = rustc_hash::FxHashSet::default();
         let mut adopted = Vec::new();
+        // A property each change journaled again goes once, where it first
+        // changed: each update carries the value as the server has it now,
+        // so a later one (a part a script moves every step, two steps to a
+        // network tick) would say nothing new, and keeping the first keeps
+        // its signals in the order the server's fired.
+        let mut described = std::mem::take(&mut self.described);
+        described.clear();
         let visible = |id| self.visible(server, id);
         let changes = server.journal().since(self.cursor);
         rook_types::count!(JournalReadReplication, changes.len());
@@ -118,6 +135,7 @@ impl Source {
                 }
                 // The property first: most entries are ones no client
                 // gets, and seeing whether one may costs a walk up the tree.
+                Change::Property { id, property } if !described.insert((*id, *property)) => {}
                 Change::Property { id, property }
                     if (*property == server.name_property()
                         || rule(*property) != Rule::Withheld)
@@ -181,6 +199,7 @@ impl Source {
                 _ => {}
             }
         }
+        self.described = described;
         for id in adopted {
             self.adopted.remove(&id);
         }
@@ -192,8 +211,41 @@ impl Source {
         out
     }
 
-    /// `id` and its visible subtree as the server has it now.
+    /// `id` and its visible subtree as the server has it now, built
+    /// without recursion (however deep it is).
     fn node(&self, server: &Dom, id: InstanceId) -> Node {
+        // Each node waiting for the children still to build under it.
+        let mut stack: Vec<(Node, std::vec::IntoIter<InstanceId>)> = Vec::new();
+        let mut node = self.node_head(server, id);
+        loop {
+            let mut children = (server.children(node.id).iter())
+                .filter(|c| self.visible(server, **c))
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter();
+            match children.next() {
+                Some(first) => {
+                    stack.push((node, children));
+                    node = self.node_head(server, first);
+                }
+                None => loop {
+                    let Some((mut parent, mut rest)) = stack.pop() else {
+                        return node;
+                    };
+                    parent.children.push(node);
+                    if let Some(next) = rest.next() {
+                        stack.push((parent, rest));
+                        node = self.node_head(server, next);
+                        break;
+                    }
+                    node = parent;
+                },
+            }
+        }
+    }
+
+    /// A node but its children.
+    fn node_head(&self, server: &Dom, id: InstanceId) -> Node {
         let inst = server.get(id).expect("visible instance exists");
         let mut properties: Vec<(PropertyId, Value)> = inst
             .properties()
@@ -214,12 +266,7 @@ impl Source {
             properties,
             attributes: inst.attributes.clone(),
             tags: inst.tags().to_vec(),
-            children: server
-                .children(id)
-                .iter()
-                .filter(|c| self.visible(server, **c))
-                .map(|&c| self.node(server, c))
-                .collect(),
+            children: Vec::new(),
         }
     }
 }

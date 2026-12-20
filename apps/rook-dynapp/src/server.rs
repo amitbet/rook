@@ -5,7 +5,8 @@
 //! - `PUT /api/place?name=<file name>`: the body is a place file; it
 //!   replaces the running world, which every viewer rejoins.
 //! - `DELETE /api/place`: back to the sample world.
-//! - WebSocket `/play`: the viewer protocol (`view.rs`, `game.rs`).
+//! - WebSocket `/play`: the viewer protocol (`view.rs`, `game.rs`), and
+//!   full Rook clients' binary session protocol (README.md#full-clients).
 
 use dynapp_wasmserver::host::{blobs, log, ws};
 use dynapp_wasmserver::{Context, Error, Request, Response, Server, TickContext, WsEvent, WsReply};
@@ -17,6 +18,10 @@ const PLACE_BLOB: &str = "place";
 const NAME_BLOB: &str = "place-name";
 /// Close code telling viewers the world was replaced (rejoin).
 const WORLD_CHANGED: u16 = 4001;
+/// Close code for a connection a frame couldn't be sent to. The agent may
+/// have closed it already (1008, its outbound queue full): clients rejoin
+/// on either.
+const SEND_FAILED: u16 = 4002;
 /// Largest place file accepted (the agent's request body limit).
 const MAX_PLACE: usize = 16 << 20;
 
@@ -91,16 +96,36 @@ impl RookServer {
         self.flush_logs();
     }
 
-    fn send(&self, outs: Vec<Out>) {
-        for out in outs {
-            let sent = match &out.frame {
-                Frame::Text(text) => ws::send(&out.conn, text),
-                Frame::Binary(bytes) => ws::send_binary(&out.conn, bytes),
-            };
-            if let Err(e) = sent {
-                // A closed or slow connection: its close event follows.
-                log("warn", &format!("send to {}: {}", out.conn, e.message));
+    /// Send each frame in order. A connection a send fails on (closed, or
+    /// too slow to take more) is closed and leaves the game: what it
+    /// missed of the replication stream can't be sent again, so carrying
+    /// on would leave it out of step with the world.
+    fn send(&mut self, mut outs: Vec<Out>) {
+        let mut dropped: Vec<String> = Vec::new();
+        while !outs.is_empty() {
+            let mut failed = Vec::new();
+            for out in outs {
+                if dropped.contains(&out.conn) || failed.contains(&out.conn) {
+                    continue;
+                }
+                let sent = match &out.frame {
+                    Frame::Text(text) => ws::send(&out.conn, text),
+                    Frame::Binary(bytes) => ws::send_binary(&out.conn, bytes),
+                };
+                if let Err(e) = sent {
+                    log("warn", &format!("send to {}: {}", out.conn, e.message));
+                    failed.push(out.conn);
+                }
             }
+            outs = Vec::new();
+            for conn in failed {
+                let _ = ws::close(&conn, SEND_FAILED);
+                if let Some(game) = &mut self.game {
+                    outs.extend(game.close(&conn));
+                }
+                dropped.push(conn);
+            }
+            self.flush_logs();
         }
     }
 }
@@ -169,10 +194,13 @@ impl Server for RookServer {
                     ..Default::default()
                 }));
             }
-            "message" if event.binary.is_none() => {
-                let text = event.text.clone();
-                self.game().message(&event.conn_id, &text)
-            }
+            "message" => match &event.binary {
+                None => {
+                    let text = event.text.clone();
+                    self.game().message(&event.conn_id, &text)
+                }
+                Some(bytes) => self.game().binary(&event.conn_id, bytes),
+            },
             "close" => self.game().close(&event.conn_id),
             _ => Vec::new(),
         };
@@ -190,5 +218,64 @@ impl Server for RookServer {
         self.flush_logs();
         self.send(outs);
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use dynapp_wasmserver::host::set_test_host;
+    use serde_json::Value;
+
+    use super::*;
+
+    fn event(kind: &str, conn: &str, text: &str) -> WsEvent {
+        WsEvent {
+            event: kind.to_owned(),
+            conn_id: conn.to_owned(),
+            text: text.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_connection_a_frame_cannot_reach_is_closed_and_leaves() {
+        // The agent refuses binary frames to "a" (as it does over its
+        // send budget) and takes everything else.
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&closed);
+        set_test_host(move |op, args| {
+            let args: Value = serde_json::from_slice(args).expect("json");
+            if op == "ws.send" && args["connId"] == "a" && args.get("bytes").is_some() {
+                return br#"{"error":{"code":"Busy","message":"over budget"}}"#.to_vec();
+            }
+            if op == "ws.close" {
+                let conn = args["connId"].as_str().unwrap_or_default().to_owned();
+                seen.borrow_mut().push((conn, args["code"].as_u64()));
+            }
+            br#"{"result":null}"#.to_vec()
+        });
+        let mut server = RookServer::default();
+        for conn in ["a", "b"] {
+            server.websocket(event("open", conn, "")).expect("open");
+        }
+        let full = json!({
+            "t":"join","name":"A","client":"rook",
+            "wire":rook_engine::session::wire::VERSION,
+            "db":format!("{:016x}", rook_engine::session::wire::database_fingerprint()),
+        });
+        server
+            .websocket(event("message", "b", r#"{"t":"join","name":"B"}"#))
+            .expect("join");
+        server
+            .websocket(event("message", "a", &full.to_string()))
+            .expect("join");
+        assert_eq!(
+            *closed.borrow(),
+            [("a".to_owned(), Some(u64::from(SEND_FAILED)))]
+        );
+        assert_eq!(server.game().players(), ["B"]);
     }
 }

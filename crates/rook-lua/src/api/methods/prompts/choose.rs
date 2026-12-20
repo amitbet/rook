@@ -87,7 +87,7 @@ pub(super) fn in_workspace(dom: &Dom, prompt: InstanceId) -> bool {
 /// position, its Attachment's world position, or its Model's
 /// `PrimaryPart`'s (measured: not a part's pivot, and a Model without a
 /// `PrimaryPart`, or any other parent, shows nothing).
-fn placement(dom: &Dom, prompt: InstanceId) -> Option<(Vec3, Option<InstanceId>)> {
+pub(crate) fn placement(dom: &Dom, prompt: InstanceId) -> Option<(Vec3, Option<InstanceId>)> {
     let parent = dom.parent(prompt)?;
     let at = |part: InstanceId| Some(dom.cframe_property(part, "CFrame")?.position);
     if dom.is_a(parent, "BasePart") {

@@ -21,7 +21,8 @@ pub const VOXEL_STUDS: f32 = 4.0;
 /// Voxels along each edge of a chunk.
 pub const CHUNK_VOXELS: i32 = 32;
 
-const CHUNK_LEN: usize = (CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS) as usize;
+/// Voxels in a chunk.
+pub const CHUNK_LEN: usize = (CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS) as usize;
 
 /// One voxel. Occupancies are bytes as `SmoothGrid` stores them: byte `b`
 /// is `(b + 1) / 256` full, so 255 is full (Confirmed: a place built with
@@ -106,6 +107,16 @@ enum Chunk {
     /// and the renderer's are one copy, and an edit copies only the chunks
     /// it writes.
     Dense(Arc<[Voxel]>),
+}
+
+/// A stored chunk as the grid keeps it, so a copy of the grid made in
+/// another process (a network client's) keeps it the same way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StoredChunk<'a> {
+    /// Every voxel the same.
+    Uniform(Voxel),
+    /// [`CHUNK_LEN`] voxels in `SmoothGrid` order (Y slowest, X fastest).
+    Dense(&'a [Voxel]),
 }
 
 /// Where voxel `v` (inside its chunk) is in a dense chunk: Y, then Z, then
@@ -196,6 +207,34 @@ impl Grid {
             .collect();
         out.sort_by_key(|(c, _)| (c.x, c.y, c.z));
         out
+    }
+
+    /// Each stored chunk as kept, in chunk order: what
+    /// [`Grid::put_stored_chunk`] rebuilds the grid from.
+    pub fn stored_chunks(&self) -> Vec<(IVec3, StoredChunk<'_>)> {
+        let mut out: Vec<_> = (self.chunks.iter())
+            .map(|(at, chunk)| {
+                let stored = match chunk {
+                    Chunk::Uniform(v) => StoredChunk::Uniform(*v),
+                    Chunk::Dense(voxels) => StoredChunk::Dense(voxels),
+                };
+                (*at, stored)
+            })
+            .collect();
+        out.sort_by_key(|(c, _)| (c.x, c.y, c.z));
+        out
+    }
+
+    /// Store chunk `at` as given, replacing what was there. Returns false,
+    /// storing nothing, if a dense chunk doesn't hold [`CHUNK_LEN`] voxels.
+    pub fn put_stored_chunk(&mut self, at: IVec3, chunk: StoredChunk<'_>) -> bool {
+        let stored = match chunk {
+            StoredChunk::Uniform(v) => Chunk::Uniform(v),
+            StoredChunk::Dense(voxels) if voxels.len() == CHUNK_LEN => Chunk::Dense(voxels.into()),
+            StoredChunk::Dense(_) => return false,
+        };
+        self.chunks.insert(at, stored);
+        true
     }
 
     pub fn uniform(&self, chunk: IVec3) -> Option<Voxel> {

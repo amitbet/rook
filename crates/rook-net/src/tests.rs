@@ -189,3 +189,46 @@ fn chat_service_children_reach_clients() {
             .is_some()
     );
 }
+
+#[test]
+fn a_property_changed_twice_goes_once_where_it_first_changed() {
+    let (mut server, _, _) = setup();
+    let ws = server.find_service("Workspace").unwrap();
+    let folder = server.create_by_name("Folder").unwrap();
+    server.set_parent(folder, Some(ws)).unwrap();
+    let v = server.create_by_name("IntValue").unwrap();
+    server.set_parent(v, Some(ws)).unwrap();
+    let mut source = Source::new(None);
+    source.snapshot(&server);
+    // Value, reparent, value: the client's signals must come in the
+    // server's order (Changed, then AncestryChanged), with the last value.
+    server
+        .set_property_by_name(v, "Value", Value::Int64(1))
+        .unwrap();
+    server.set_parent(v, Some(folder)).unwrap();
+    server
+        .set_property_by_name(v, "Value", Value::Int64(2))
+        .unwrap();
+    let updates = source.updates(&server);
+    let kinds: Vec<&str> = updates
+        .iter()
+        .map(|u| match u {
+            Update::Property { .. } => "property",
+            Update::Place { .. } => "place",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["property", "place"]);
+    assert!(matches!(
+        updates[0],
+        Update::Property {
+            value: Value::Int64(2),
+            ..
+        }
+    ));
+    // The next frame describes its own changes again.
+    server
+        .set_property_by_name(v, "Value", Value::Int64(3))
+        .unwrap();
+    assert_eq!(source.updates(&server).len(), 1);
+}

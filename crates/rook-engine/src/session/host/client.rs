@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Messages a client holds for the instances they name, at most.
+pub const MAX_EARLY_MESSAGES: usize = 4096;
+
 /// A client end: its DataModel and how its instances map to the server's.
 #[derive(Debug)]
 pub struct ClientHost {
@@ -16,12 +19,19 @@ pub struct ClientHost {
     /// called in the same server frame), tried again after the next
     /// updates.
     pub(super) early_effects: Vec<(InstanceId, EffectCall)>,
+    /// Remote calls and Tool activations naming server instances that
+    /// hadn't replicated yet (a script made one and sent it in the same
+    /// frame), and any that came after them, delivered after the next
+    /// updates: the instance arrives first, as on Roblox.
+    pub(super) early_messages: Vec<ToClient>,
     /// The pose last sent for each assembly the client owns, by the
     /// server's id of its root, so a still one sends nothing.
     pub(super) last_poses: FxHashMap<InstanceId, ToServer>,
     /// What the server last said this client owns, by the server's ids.
     pub(super) owned: rook_lua::OwnedHere,
-    /// ClickDetector hovers the frame's own mouse refresh found, to send.
+    /// What to send with the next [`ClientHost::outgoing`]: ClickDetector
+    /// hovers the frame's own mouse refresh found, and answers to invokes
+    /// that can't run here.
     pub(super) hover_out: Vec<ToServer>,
 }
 
@@ -84,6 +94,7 @@ impl ClientHost {
             calls: FxHashMap::default(),
             next_call: 0,
             early_effects: Vec::new(),
+            early_messages: Vec::new(),
             last_poses: FxHashMap::default(),
             owned: rook_lua::OwnedHere::default(),
             hover_out: Vec::new(),
@@ -150,6 +161,50 @@ impl ClientHost {
     }
 
     pub fn deliver(&mut self, msg: &ToClient) {
+        // A server that never sends the instances it named doesn't grow
+        // the queue for good: the oldest goes as it is.
+        if self.early_messages.len() >= MAX_EARLY_MESSAGES {
+            let oldest = self.early_messages.remove(0);
+            self.deliver_now(&oldest);
+        }
+        let waits = match msg {
+            ToClient::Remote(m) => !self.early_messages.is_empty() || !self.knows_all(m),
+            ToClient::ActivateTool(a) => {
+                !self.early_messages.is_empty() || self.sink.client_id(a.tool).is_none()
+            }
+            _ => false,
+        };
+        if waits {
+            self.early_messages.push(msg.clone());
+            return;
+        }
+        self.deliver_now(msg);
+        if matches!(msg, ToClient::Updates { .. }) {
+            for early in std::mem::take(&mut self.early_messages) {
+                self.deliver_now(&early);
+            }
+        }
+    }
+
+    /// Whether every server instance `m` names has replicated here.
+    fn knows_all(&self, m: &RemoteMessage) -> bool {
+        fn known(sink: &Sink, v: &NetValue) -> bool {
+            match v {
+                NetValue::Instance(id) => sink.client_id(*id).is_some(),
+                NetValue::Data(Value::Ref(Some(r))) => {
+                    sink.client_id(InstanceId::from_ref(*r)).is_some()
+                }
+                NetValue::Table(entries) => entries
+                    .iter()
+                    .all(|(k, v)| known(sink, k) && known(sink, v)),
+                _ => true,
+            }
+        }
+        m.remote.is_none_or(|r| self.sink.client_id(r).is_some())
+            && m.args.iter().all(|a| known(&self.sink, a))
+    }
+
+    fn deliver_now(&mut self, msg: &ToClient) {
         let rt = self.client.runtime();
         match msg {
             &ToClient::Updates { time, ref updates } => {
@@ -222,15 +277,28 @@ impl ClientHost {
                             rt.deliver_event(r, None, &args);
                         }
                     }
-                    RemoteKind::InvokeClient { call, .. } => {
-                        self.next_call += 1;
-                        self.calls.insert(self.next_call, *call);
-                        if let Some(r) = remote {
+                    RemoteKind::InvokeClient { call, .. } => match remote {
+                        Some(r) => {
+                            self.next_call += 1;
+                            self.calls.insert(self.next_call, *call);
                             self.client
                                 .runtime()
                                 .deliver_invoke(r, None, self.next_call, &args);
                         }
-                    }
+                        // Still not here after the updates that would have
+                        // brought it: the server's invoke fails rather than
+                        // waiting for good.
+                        None => self.hover_out.push(ToServer::Remote(RemoteMessage {
+                            remote: None,
+                            kind: RemoteKind::Reply {
+                                call: *call,
+                                ok: false,
+                            },
+                            args: vec![NetValue::String(
+                                b"RemoteFunction is not replicated".to_vec(),
+                            )],
+                        })),
+                    },
                     RemoteKind::Reply { call, ok } => rt.deliver_reply(*call, *ok, &args),
                     RemoteKind::FireServer | RemoteKind::InvokeServer { .. } => {}
                 }
@@ -284,17 +352,15 @@ impl ClientHost {
     pub(super) fn owned_poses(&self) -> Vec<ToServer> {
         let w = self.client.runtime().world();
         let character = (w.dom.local_player()).and_then(|p| rook_lua::character_root(&w.dom, p));
-        let mut roots: Vec<InstanceId> = (character.into_iter())
-            .chain(
-                w.owned_here
-                    .parts
-                    .iter()
-                    .filter_map(|&p| w.physics.root_of(p)),
-            )
-            .filter(|&root| w.physics.simulates(root))
+        // The character first, then the rest in a stable order.
+        let mut roots: Vec<InstanceId> = (w.owned_here.parts.iter())
+            .filter_map(|&p| w.physics.root_of(p))
+            .filter(|&root| Some(root) != character)
             .collect();
         roots.sort_unstable();
         roots.dedup();
+        roots.splice(0..0, character);
+        roots.retain(|&root| w.physics.simulates(root));
         roots
             .into_iter()
             .filter_map(|root| {

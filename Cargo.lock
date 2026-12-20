@@ -3908,6 +3908,7 @@ dependencies = [
  "nu-ansi-term",
  "profiling",
  "rbx_dom_weak",
+ "rbx_types",
  "reedline",
  "rook-audio",
  "rook-content",
