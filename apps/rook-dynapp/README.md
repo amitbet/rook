@@ -104,8 +104,9 @@ enum item in a remote value must exist):
   only as its Humanoid could, each axis on its own: across at `WalkSpeed`,
   up at its jump (each times 1.5 plus 16 studs/s), or a faster speed it
   had (off a moving seat) as it falls off (`coast_decay`, 50 studs/s²);
-  down, and to a faster fall speed, only as 1.5 times gravity takes from
-  how fast it last went, paid in time. Joined to what carries it
+  down as fast as it last went either way (a ceiling may stop or turn a
+  jump at once) or as it walks, and faster only as 1.5 times gravity
+  takes, paid in time. Joined to what carries it
   (seated), it's posed by that assembly's root, as a loose part. A loose assembly the engine gave the client moves at
   most 500 studs/s and 60 rad/s, its nearest member within 100 studs of
   its character (measured as ownership is assigned). Only a script's

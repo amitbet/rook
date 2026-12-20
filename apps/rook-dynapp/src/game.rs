@@ -532,6 +532,19 @@ impl Game {
             .position(|w| w.part == pose.part);
         let walk = at.map(|i| self.clients[index].walks[i]);
         let Some(motion) = self.plausible(index, &pose, walk.as_ref()) else {
+            // The client is put back where the server has it, moving as
+            // the server has it: its next pose goes on from there (no
+            // more time, though).
+            if let Some(i) = at
+                && let Some(m) = &mut self.clients[index].walks[i].motion
+            {
+                let dom = &self.host.server().runtime().world().dom;
+                if let Some(cf) = dom.cframe_property(pose.part, "CFrame") {
+                    m.at = cf.position;
+                }
+                m.linear =
+                    (dom.vector3_property(pose.part, "AssemblyLinearVelocity")).unwrap_or_default();
+            }
             // A part the engine gave the client goes back to the server.
             let mut w = self.host.server().runtime().world_mut();
             if rook_lua::revoke_automatic(&mut w, pose.part)
@@ -564,15 +577,32 @@ impl Game {
             walk.motion = Some(motion);
             return;
         }
+        // What's no longer an assembly's root (a seat it left) walks no
+        // more; past the cap, an idle walk makes room.
+        {
+            let w = self.host.server().runtime().world();
+            walks.retain(|walk| {
+                walk.pending.is_some() || w.physics.root_of(walk.part) == Some(walk.part)
+            });
+        }
         let others = walks.iter().filter(|w| Some(w.part) != character).count();
-        if Some(pose.part) != character && others >= MAX_WALKS {
+        let room = if Some(pose.part) == character {
+            MAX_WALKS
+        } else {
+            MAX_WALKS - 1
+        };
+        for _ in room..others {
             let idle = walks
                 .iter()
                 .position(|w| w.pending.is_none() && Some(w.part) != character);
-            let Some(idle) = idle else {
+            // The character always has room, if not an idle walk's then
+            // a busy one's.
+            let busy = || walks.iter().position(|w| Some(w.part) != character);
+            let Some(gone) = idle.or_else(|| busy().filter(|_| Some(pose.part) == character))
+            else {
                 return;
             };
-            walks.remove(idle);
+            walks.remove(gone);
         }
         walks.push(Walk {
             part: pose.part,
@@ -667,25 +697,36 @@ impl Game {
                     return None;
                 }
                 let (across, up) = (walking.max(flat(last.linear)), jumping.max(last.linear.y));
-                // Gravity speeds its fall from how fast it last went
-                // down (or up), no faster: the time that takes, and to
-                // drop that far. From where the server had it, by the
-                // slack more.
+                // Going down as fast as it last went (either way: a hit
+                // ceiling may stop or turn it back at once), or as fast
+                // as it walks (down a slope or a step, as its Humanoid
+                // keeps to the floor), is free; gravity gives it more no
+                // faster: the time that takes, and to drop that far. From
+                // where the server had it, by the slack more.
                 let fresh_slack = if slack > 0.0 {
                     limits.character_slack
                 } else {
                     0.0
                 };
-                let speeding = (last.linear.y - v.y - fresh_slack).max(0.0) / pull;
-                let falling = (-last.linear.y).max(0.0) + fresh_slack;
+                let falling = last.linear.y.abs().max(walking) + fresh_slack;
+                let gained = (-v.y - falling).max(0.0);
+                let speeding = if gained == 0.0 {
+                    0.0
+                } else if pull > 0.0 {
+                    gained / pull
+                } else {
+                    f32::INFINITY
+                };
                 let d = to - last.at;
                 let drop = (-d.y - slack).max(0.0);
                 let dropping = if drop == 0.0 {
                     0.0
                 } else if pull > 0.0 {
                     ((falling * falling + 2.0 * pull * drop).sqrt() - falling) / pull
-                } else {
+                } else if falling > 0.0 {
                     drop / falling
+                } else {
+                    f32::INFINITY
                 };
                 over(flat(d), across)
                     .max(over(d.y.max(0.0), up))

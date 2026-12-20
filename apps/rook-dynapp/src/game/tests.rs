@@ -800,6 +800,44 @@ fn a_full_client_walks_every_assembly_it_owns_and_always_its_character() {
     );
     game.tick(STEP);
     assert!(game.clients[0].walks.iter().all(|w| w.pending.is_none()));
+    // The character's root changing (one seat after another) keeps the
+    // cap: what it left behind makes room.
+    for i in 0..6 {
+        game.host
+            .server()
+            .run_extra_script(&format!(
+                r#"local c = game.Players:GetPlayers()[1].Character
+                local old = workspace:FindFirstChild("Ride")
+                if old then old:Destroy() end
+                local seat = Instance.new("VehicleSeat")
+                seat.Name = "Seat{i}"
+                seat.RootPriority = 127
+                seat.CFrame = c.HumanoidRootPart.CFrame * CFrame.new(0, -2, 0)
+                seat.Parent = workspace
+                local w = Instance.new("WeldConstraint")
+                w.Name = "Ride"
+                w.Part0 = seat
+                w.Part1 = c.HumanoidRootPart
+                w.Parent = workspace
+                c.Humanoid.Sit = true"#
+            ))
+            .expect("script runs");
+        game.tick(STEP);
+        let seat = {
+            let w = game.host.server().runtime().world();
+            let ws = w.dom.find_service("Workspace").expect("workspace");
+            w.dom
+                .find_first_child(ws, &format!("Seat{i}"), false)
+                .expect("seat")
+        };
+        let at = server_position(&game, seat);
+        let msg = pose_of(seat, at, Vec3::ZERO);
+        assert!(game.binary("a", &wire::encode_to_server(&[msg])).is_empty());
+        let walks = &game.clients[0].walks;
+        assert!(walks.iter().any(|w| w.part == seat), "seat {i} walks");
+        assert!(walks.len() <= MAX_WALKS + 1, "{} walks", walks.len());
+        game.tick(STEP);
+    }
 }
 
 #[test]
@@ -2158,9 +2196,10 @@ fn a_fall_speed_costs_the_time_gravity_takes() {
         .collect();
     game.binary("a", &wire::encode_to_server(&falls));
     game.tick(STEP);
-    // At most the 0.5 s spare and a step, at 1.5 × gravity.
+    // At most as fast as it walks (16 × 1.5 + 16, free: down a slope),
+    // then the 0.5 s spare and a step at 1.5 × gravity.
     let fall = server_velocity(&game, root);
-    assert!(fall.y >= -0.52 * 196.2 * 1.5, "{fall}");
+    assert!(fall.y >= -(40.0 + 0.52 * 196.2 * 1.5), "{fall}");
 }
 
 /// Seated, a character moves with its seat; standing again, it may keep
@@ -2274,4 +2313,53 @@ fn a_client_drives_a_vehicle_by_its_root() {
     assert_eq!(game.clients[0].refused_poses, 0);
     let (mine, server) = roots(&game, 0, &client).expect("roots");
     assert!(mine.distance(server) < 3.0, "{mine} {server}");
+}
+
+/// A jump into a ceiling under low gravity stops the character at once:
+/// losing its upward speed (or turning it down) costs nothing, so its
+/// poses aren't refused and it walks on; so too under high gravity.
+#[test]
+fn a_ceiling_stops_a_jump_at_any_gravity() {
+    for gravity in [196.2, 60.0, 10.0, 0.0, 600.0] {
+        let mut game = Game::new(None).expect("sample loads");
+        let mut client = join_full(&mut game, "a", "A");
+        for _ in 0..15 {
+            play(&mut game, "a", &mut client, Vec3::ZERO);
+        }
+        game.host
+            .server()
+            .run_extra_script(&format!(
+                r#"workspace.Gravity = {gravity}
+                local p = Instance.new("Part")
+                p.Name = "Ceiling"
+                p.Size = Vector3.new(24, 1, 24)
+                p.Position = Vector3.new(0, 11, 0)
+                p.Anchored = true
+                p.Parent = workspace"#
+            ))
+            .expect("script runs");
+        for _ in 0..10 {
+            play(&mut game, "a", &mut client, Vec3::ZERO);
+        }
+        client
+            .client()
+            .run_extra_script("game.Players.LocalPlayer.Character.Humanoid.Jump = true")
+            .expect("jumps");
+        let before = roots(&game, 0, &client).expect("roots").1;
+        for i in 0..180 {
+            let walk = if i >= 60 { Vec3::X } else { Vec3::ZERO };
+            play(&mut game, "a", &mut client, walk);
+        }
+        let refused = game.clients[0].refused_poses;
+        assert!(refused <= 2, "gravity {gravity}: {refused} refused");
+        let (mine, server) = roots(&game, 0, &client).expect("roots");
+        assert!(
+            mine.distance(server) < 3.0,
+            "gravity {gravity}: {mine} {server}"
+        );
+        assert!(
+            server.x - before.x > 10.0,
+            "gravity {gravity}: {before} {server}"
+        );
+    }
 }
