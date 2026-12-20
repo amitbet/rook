@@ -1,6 +1,6 @@
 //! The page's socket to a hosted server, as [`crate::net`] uses it: what
 //! arrives goes into its [`Inbound`] queue (one copy out of the browser's
-//! buffer, in order, bounded: [`Arrivals`]), and frames go out with
+//! buffer, in order, bounded: [`crate::net::Queue`]), and frames go out with
 //! `send` (one copy in). The socket is the page's: the DynApp wrapper
 //! opens it (`appShell.servers.websocket`) and hands it over, so this
 //! only listens and sends, and stops listening when dropped.
@@ -14,22 +14,19 @@
 //! an event's `data`, `code` and `reason` are read as properties; binary
 //! data may come as an `ArrayBuffer`, a view of one or a `Blob`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use js_sys::{Function, Reflect};
 use rook_engine::session::host::Joined;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::net::{Arrivals, Arrived, Inbound, JoinState, Joining, Message, SEND_FAILED, WireLink};
+use crate::net::{Arrived, Inbound, JoinState, Joining, Message, SEND_FAILED, WireLink};
 
 type Listener = Closure<dyn FnMut(JsValue)>;
 
 /// A socket the page listens to.
 pub(crate) struct Socket {
     ws: JsValue,
-    arrivals: Rc<RefCell<Arrivals>>,
+    arrivals: Inbound,
     listeners: Vec<(&'static str, Listener)>,
     /// Called when a `send` fails later (its promise rejects).
     send_failed: Function,
@@ -65,7 +62,7 @@ pub(crate) fn close_socket(ws: &JsValue, code_reason: Option<(u16, &str)>) {
 }
 
 /// Queue what a socket's message event carries.
-fn deliver_data(arrivals: &Rc<RefCell<Arrivals>>, ws: &JsValue, data: &JsValue) {
+fn deliver_data(arrivals: &Inbound, ws: &JsValue, data: &JsValue) {
     let message = if let Some(text) = data.as_string() {
         Message::Text(text)
     } else if let Some(buffer) = data.dyn_ref::<js_sys::ArrayBuffer>() {
@@ -80,8 +77,14 @@ fn deliver_data(arrivals: &Rc<RefCell<Arrivals>>, ws: &JsValue, data: &JsValue) 
         );
         Message::Binary(bytes.to_vec())
     } else if let Some(blob) = data.dyn_ref::<web_sys::Blob>() {
-        // Read later; what arrives meanwhile waits behind it.
-        let ticket = arrivals.borrow_mut().hold();
+        // Read later; it counts against the queue from now, and what
+        // arrives meanwhile waits behind it. A read that fails, or takes
+        // longer than [`READ_TIMEOUT_MS`], fails the session.
+        let Some(ticket) = arrivals.borrow_mut().hold(blob.size() as usize) else {
+            overflowed(Arrived::Failed, ws);
+            return;
+        };
+        expire_read(arrivals, ws, ticket);
         let read = wasm_bindgen_futures::JsFuture::from(blob.array_buffer());
         let (arrivals, ws) = (arrivals.clone(), ws.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -100,18 +103,41 @@ fn deliver_data(arrivals: &Rc<RefCell<Arrivals>>, ws: &JsValue, data: &JsValue) 
     overflowed(arrived, ws);
 }
 
-/// Close the socket when the page stopped reading it: the queue now ends
-/// with the close that joins again.
+/// How long a `Blob` may take to read before the session gives up on it.
+const READ_TIMEOUT_MS: i32 = 10_000;
+
+/// Fail the session if `ticket`'s read is still pending after
+/// [`READ_TIMEOUT_MS`] (filling it now does nothing if it was read).
+fn expire_read(arrivals: &Inbound, ws: &JsValue, ticket: u64) {
+    let (arrivals, ws) = (arrivals.clone(), ws.clone());
+    let expire = Closure::once_into_js(move || {
+        let arrived = arrivals.borrow_mut().fill(ticket, None);
+        overflowed(arrived, &ws);
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            expire.unchecked_ref(),
+            READ_TIMEOUT_MS,
+        );
+    }
+}
+
+/// Close the socket when the session failed (the page fell behind, or
+/// couldn't read a message): the queue now ends with the close that
+/// joins again.
 fn overflowed(arrived: Arrived, ws: &JsValue) {
-    if arrived == Arrived::Overflowed {
-        close_socket(ws, Some((1000, crate::net::FELL_BEHIND)));
+    if arrived == Arrived::Failed {
+        close_socket(
+            ws,
+            Some((1000, "Rook fell behind or couldn't read the server")),
+        );
     }
 }
 
 /// A send failed (`why`): the session closes as the server closes it
 /// when it can't send ([`SEND_FAILED`]), which joins again, and so does
 /// the socket.
-fn send_failed(arrivals: &Rc<RefCell<Arrivals>>, ws: &JsValue, why: &JsValue) {
+fn send_failed(arrivals: &Inbound, ws: &JsValue, why: &JsValue) {
     let why = why
         .dyn_ref::<js_sys::Error>()
         .map(|e| String::from(e.message()))
@@ -144,7 +170,7 @@ impl Socket {
         if get(&ws, "binaryType").as_string().as_deref() != Some("arraybuffer") {
             let _ = Reflect::set(&ws, &"binaryType".into(), &"arraybuffer".into());
         }
-        let arrivals = Rc::new(RefCell::new(Arrivals::default()));
+        let arrivals = Inbound::default();
         let mut listeners: Vec<(&'static str, Listener)> = Vec::new();
         {
             let (arrivals, ws) = (arrivals.clone(), ws.clone());
@@ -190,12 +216,12 @@ impl Socket {
     }
 
     fn inbound(&self) -> Inbound {
-        self.arrivals.borrow().inbound()
+        self.arrivals.clone()
     }
 
     /// Send `data`. A send that throws, or whose promise rejects later,
     /// closes the session ([`send_failed`]).
-    fn send(ws: &JsValue, arrivals: &Rc<RefCell<Arrivals>>, on_fail: &Function, data: &JsValue) {
+    fn send(ws: &JsValue, arrivals: &Inbound, on_fail: &Function, data: &JsValue) {
         let Some(send) = method(ws, "send") else {
             return;
         };

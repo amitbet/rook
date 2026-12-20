@@ -51,6 +51,15 @@ is called off (a socket its `reopen` opens late is closed unused).
 `rook.dispose()` closes the socket, drops the game, removes the page's
 listeners, ends the frame loop and lets go of the GPU.
 
+Once a Rook can't play any more, `connect` and `play_local` throw an
+`Error` whose message the page can show, and `connect` closes the socket
+it was handed: `error.name` is `"RookDisposed"` after `dispose()`, and
+`"RookStopped"` once drawing failed for good (the GPU was lost and
+couldn't be made again three times; `status()` says so too, and the
+page has already left the server). Either way, make another with
+`RookWeb.create` to play again. A socket without `send`, `close` and
+`addEventListener` is a `TypeError`.
+
 The socket is taken by its shape: a `WebSocket`, or anything with
 `send`, `close` and `addEventListener` whose events carry `data`, `code`
 and `reason`, as the DynApp Shell's `appShell.servers.websocket()`
@@ -87,10 +96,16 @@ of what was held. Enter sends `{"t":"chat","text"}`, Escape cancels.
   A hidden tab gets no frames, so a timer steps the game without
   drawing whenever frames stop (as often as the browser runs a hidden
   tab's timers, about once a second): the session keeps reading what
-  the server sends. Its queue is bounded (3600 messages or 256 MiB); a
-  page that stops reading closes the session as 1008 (fell behind), and
-  one that can't draw any more (the GPU gone for good) leaves the
-  server.
+  the server sends, at most 2 MiB a frame (a backlog spreads over a few
+  frames). Its queue is bounded, counting a `Blob` still being read by
+  its size: 1800 messages, and 24 MiB once joined (a minute of updates
+  for 256 moving parts, about 200 ms to apply), the size of a whole
+  `Joined` while joining. Past that the page is too far behind to catch
+  up by replaying, and the session closes as 1008 (fell behind) to join
+  again; so does one with a message that couldn't be read (a `Blob`
+  read that failed or took over 10 s), as 4002. A close doesn't wait
+  for reads still pending. A page that can't draw any more (the GPU
+  gone for good) leaves the server.
   The local server steps at a fixed 60 Hz inside the link; the client
   steps once per drawn frame by the frame's time, as rook-client's live
   Play mode does. Both take the same frame time, capped at 0.1 s (a

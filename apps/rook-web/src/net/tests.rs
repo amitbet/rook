@@ -64,11 +64,17 @@ impl World {
             };
             let mut inbound = client.inbound.borrow_mut();
             match o.frame {
-                Frame::Text(t) => inbound.push_back(Message::Text(t)),
-                Frame::Binary(b) if self.split_for == Some(client.conn) => {
-                    inbound.extend(pieces(&b).into_iter().map(Message::Binary));
+                Frame::Text(t) => {
+                    inbound.deliver(Message::Text(t));
                 }
-                Frame::Binary(b) => inbound.push_back(Message::Binary(b)),
+                Frame::Binary(b) if self.split_for == Some(client.conn) => {
+                    for piece in pieces(&b) {
+                        inbound.deliver(Message::Binary(piece));
+                    }
+                }
+                Frame::Binary(b) => {
+                    inbound.deliver(Message::Binary(b));
+                }
             }
         }
     }
@@ -226,7 +232,7 @@ fn a_refused_join_fails() {
     let inbound = Inbound::default();
     let joining = Joining::start(inbound.clone(), |_| {}, Box::new(|_| {}), "Ann");
     let refusal = json!({"t": "error", "message": "wire 2 needed"}).to_string();
-    inbound.borrow_mut().push_back(Message::Text(refusal));
+    inbound.borrow_mut().deliver(Message::Text(refusal));
     assert!(matches!(
         joining.poll(),
         JoinState::Failed(Event::Error(why)) if why == "wire 2 needed"
@@ -234,7 +240,7 @@ fn a_refused_join_fails() {
 
     let inbound = Inbound::default();
     let joining = Joining::start(inbound.clone(), |_| {}, Box::new(|_| {}), "Ann");
-    inbound.borrow_mut().push_back(Message::Closed {
+    inbound.borrow_mut().deliver(Message::Closed {
         code: 1006,
         reason: String::new(),
     });
@@ -280,10 +286,12 @@ fn a_server_too_old_for_full_clients_fails_clearly() {
     let inbound = Inbound::default();
     let joining = Joining::start(inbound.clone(), |_| {}, Box::new(|_| {}), "Ann");
     let welcome = json!({"t":"welcome","you":1,"name":"Ann","step":1.0/60.0,"input":true});
-    inbound.borrow_mut().extend([
-        Message::Text(welcome.to_string()),
-        Message::Binary(vec![1, 0, 0, 0]),
-    ]);
+    inbound
+        .borrow_mut()
+        .deliver(Message::Text(welcome.to_string()));
+    inbound
+        .borrow_mut()
+        .deliver(Message::Binary(vec![1, 0, 0, 0]));
     match joining.poll() {
         JoinState::Failed(Event::Incompatible(why)) => assert_eq!(why, TOO_OLD),
         other => panic!("{other:?}"),
@@ -301,69 +309,181 @@ fn which_closes_rejoin() {
     assert_eq!(join["db"].as_str().map(str::len), Some(16));
 }
 
+/// Everything queued, oldest first.
+fn drain(queue: &mut Queue) -> Vec<Message> {
+    std::iter::from_fn(|| queue.pop_front()).collect()
+}
+
+fn closed(code: u16, reason: &str) -> Message {
+    Message::Closed {
+        code,
+        reason: reason.into(),
+    }
+}
+
 #[test]
-fn arrivals_keep_their_order_around_one_read_later() {
-    let mut arrivals = Arrivals::default();
-    let inbound = arrivals.inbound();
-    arrivals.deliver(Message::Text("a".into()));
-    let blob = arrivals.hold();
-    arrivals.deliver(Message::Text("c".into()));
-    let unread = arrivals.hold();
-    arrivals.deliver(Message::Closed {
-        code: 1000,
-        reason: String::new(),
-    });
-    assert_eq!(inbound.borrow().len(), 1, "what follows a Blob waits");
-    arrivals.fill(unread, None);
-    assert_eq!(inbound.borrow().len(), 1);
-    arrivals.fill(blob, Some(Message::Binary(vec![2])));
-    let got: Vec<Message> = inbound.borrow_mut().drain(..).collect();
+fn messages_keep_their_order_around_one_read_later() {
+    let mut queue = Queue::default();
+    queue.deliver(Message::Text("a".into()));
+    let blob = queue.hold(1).expect("room");
+    queue.deliver(Message::Text("c".into()));
+    let later = queue.hold(1).expect("room");
+    queue.deliver(Message::Text("e".into()));
     assert_eq!(
-        got,
+        drain(&mut queue),
+        [Message::Text("a".into())],
+        "what follows a Blob waits"
+    );
+    queue.fill(later, Some(Message::Binary(vec![4])));
+    assert!(queue.pop_front().is_none());
+    queue.fill(blob, Some(Message::Binary(vec![2])));
+    assert_eq!(
+        drain(&mut queue),
         [
-            Message::Text("a".into()),
             Message::Binary(vec![2]),
             Message::Text("c".into()),
-            Message::Closed {
-                code: 1000,
-                reason: String::new()
-            },
+            Message::Binary(vec![4]),
+            Message::Text("e".into()),
         ]
     );
-    assert!(arrivals.closed());
-    arrivals.deliver(Message::Text("late".into()));
-    assert!(
-        inbound.borrow().is_empty(),
+    assert_eq!((queue.len(), queue.bytes()), (0, 0));
+    queue.deliver(closed(1000, ""));
+    queue.deliver(Message::Text("late".into()));
+    assert_eq!(
+        drain(&mut queue),
+        [closed(1000, "")],
         "nothing queues after the close"
     );
 }
 
+/// A Blob that couldn't be read (or took too long, which the socket
+/// reports the same way) fails the session: the next update isn't
+/// applied over the gap.
+#[test]
+fn an_unreadable_message_fails_the_session() {
+    let mut queue = Queue::default();
+    let blob = queue.hold(10).expect("room");
+    queue.deliver(Message::Binary(vec![1; 10]));
+    assert_eq!(queue.fill(blob, None), Arrived::Failed);
+    assert_eq!(drain(&mut queue), [closed(SEND_FAILED, UNREADABLE)]);
+    assert!(rejoins(SEND_FAILED));
+    // The read finishing later changes nothing.
+    assert_eq!(
+        queue.fill(blob, Some(Message::Binary(vec![0]))),
+        Arrived::Kept
+    );
+    assert!(queue.is_empty());
+}
+
+/// A close doesn't wait for reads still pending: it's delivered after
+/// what was ready before them.
+#[test]
+fn a_close_does_not_wait_for_pending_reads() {
+    let mut queue = Queue::default();
+    queue.deliver(Message::Text("a".into()));
+    let stalled = queue.hold(100).expect("room");
+    queue.deliver(Message::Text("b".into()));
+    queue.deliver(closed(WORLD_REPLACED, "new place"));
+    assert_eq!(
+        drain(&mut queue),
+        [
+            Message::Text("a".into()),
+            closed(WORLD_REPLACED, "new place")
+        ]
+    );
+    assert_eq!(queue.bytes(), 0);
+    assert_eq!(
+        queue.fill(stalled, Some(Message::Binary(vec![1]))),
+        Arrived::Kept
+    );
+    assert!(queue.is_empty());
+}
+
+/// Messages being read count against the limits from when they arrive:
+/// a stalled read and enough after it fail the session.
+#[test]
+fn a_stalled_read_counts_against_the_limits() {
+    let mut queue = Queue::default();
+    queue.joined();
+    let _stalled = queue.hold(64).expect("room");
+    for _ in 1..MAX_QUEUED_MESSAGES {
+        assert_eq!(queue.deliver(Message::Binary(vec![0; 8])), Arrived::Kept);
+    }
+    assert_eq!(queue.deliver(Message::Binary(vec![0; 8])), Arrived::Failed);
+    assert_eq!(drain(&mut queue), [closed(POLICY, FELL_BEHIND)]);
+
+    // A Blob's size is reserved before it's read.
+    let mut queue = Queue::default();
+    queue.joined();
+    queue.deliver(Message::Binary(vec![0; MAX_QUEUED_BYTES - 10]));
+    assert_eq!(queue.hold(11), None);
+    assert_eq!(drain(&mut queue), [closed(POLICY, FELL_BEHIND)]);
+}
+
+/// The steady cap is far below the allowance for joining, which takes a
+/// whole `Joined`; bytes are counted as messages come and go.
 #[test]
 fn an_unread_queue_closes_the_session_to_join_again() {
-    let mut arrivals = Arrivals::default();
-    let inbound = arrivals.inbound();
-    for _ in 0..MAX_QUEUED_MESSAGES {
-        assert_eq!(arrivals.deliver(Message::Binary(vec![0; 8])), Arrived::Kept);
+    let mut queue = Queue::default();
+    let piece = wire::MAX_PIECE;
+    let pieces = MAX_QUEUED_BYTES / piece + 4;
+    for _ in 0..pieces {
+        assert_eq!(
+            queue.deliver(Message::Binary(vec![0; piece])),
+            Arrived::Kept,
+            "joining"
+        );
     }
+    drain(&mut queue);
+    queue.joined();
+    for _ in 0..MAX_QUEUED_BYTES / piece {
+        assert_eq!(
+            queue.deliver(Message::Binary(vec![0; piece])),
+            Arrived::Kept
+        );
+    }
+    // Reading some makes room again.
+    queue.pop_front();
     assert_eq!(
-        arrivals.deliver(Message::Binary(vec![0; 8])),
-        Arrived::Overflowed
+        queue.deliver(Message::Binary(vec![0; piece])),
+        Arrived::Kept
     );
-    let got: Vec<Message> = inbound.borrow_mut().drain(..).collect();
     assert_eq!(
-        got,
-        [Message::Closed {
-            code: POLICY,
-            reason: FELL_BEHIND.into()
-        }]
+        queue.deliver(Message::Binary(vec![0; piece])),
+        Arrived::Failed
     );
+    assert_eq!(drain(&mut queue), [closed(POLICY, FELL_BEHIND)]);
     assert!(rejoins(POLICY));
+    const { assert!(MAX_JOINING_BYTES > MAX_QUEUED_BYTES * 8) };
+}
 
-    let mut arrivals = Arrivals::default();
-    arrivals.deliver(Message::Binary(vec![0; MAX_QUEUED_BYTES - 1]));
-    assert_eq!(
-        arrivals.deliver(Message::Binary(vec![0; 2])),
-        Arrived::Overflowed,
-        "bytes are bounded too"
-    );
+/// A backlog is applied a few MiB a frame, not all in one.
+#[test]
+fn a_backlog_is_applied_over_several_pumps() {
+    let inbound = Inbound::default();
+    inbound.borrow_mut().joined();
+    let mut link = WireLink {
+        inbound: inbound.clone(),
+        sink: Box::new(|_| {}),
+        joiner: Reassembler::new(MAX_FRAME_BYTES),
+        outbox: Vec::new(),
+        unsent: 0.0,
+        events: Vec::new(),
+        traffic: Traffic::default(),
+    };
+    // Text the page doesn't show, 5 MiB of it.
+    let line = "x".repeat(256 << 10);
+    for _ in 0..20 {
+        inbound.borrow_mut().deliver(Message::Text(line.clone()));
+    }
+    let mut inbox = Vec::new();
+    let mut pumps = 0;
+    while !inbound.borrow().is_empty() {
+        let before = inbound.borrow().bytes();
+        link.pump(0.0, &mut inbox);
+        assert!(before - inbound.borrow().bytes() <= PUMP_BYTES);
+        pumps += 1;
+    }
+    assert_eq!(pumps, 3);
+    assert_eq!(link.traffic.down, 5 << 20);
 }

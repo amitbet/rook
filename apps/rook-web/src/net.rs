@@ -36,8 +36,8 @@ pub enum Message {
 }
 
 /// What the socket delivered and the session hasn't read yet, oldest
-/// first. The page's socket pushes; the frame drains.
-pub type Inbound = Rc<RefCell<VecDeque<Message>>>;
+/// first ([`Queue`]). The page's socket pushes; the frame reads.
+pub type Inbound = Rc<RefCell<Queue>>;
 
 /// Where frames for the server go: the page's socket.
 pub type Sink = Box<dyn FnMut(Vec<u8>)>;
@@ -59,18 +59,32 @@ pub fn rejoins(code: u16) -> bool {
     matches!(code, WORLD_REPLACED | SEND_FAILED | POLICY)
 }
 
-/// The most messages and bytes the page queues for the session before
-/// it gives up on it: the session reads the queue every frame, and while
-/// the page is hidden on a timer, so a queue this long means it stopped
-/// reading (two minutes of 30 Hz batches, or a frame the largest a
-/// `Joined` may be). Unbounded, a stalled page would keep every batch the
-/// server sends until the tab runs out of memory.
-pub const MAX_QUEUED_MESSAGES: usize = 3600;
-pub const MAX_QUEUED_BYTES: usize = MAX_FRAME_BYTES;
+/// The most the page queues for a session before giving up on it, as
+/// messages and as bytes: the session reads the queue every frame, and
+/// while the page is hidden on a timer, so a longer queue means it fell
+/// too far behind to catch up by replaying (it joins again instead).
+/// Measured with 256 moving parts: a minute of 30 Hz batches (1800) is
+/// 24.6 MiB and takes about 200 ms to apply, so the steady cap stays
+/// near that. Joining allows a whole `Joined` (the largest frame the
+/// client joins, [`MAX_FRAME_BYTES`]) and a piece more, which the
+/// reassembler would hold anyway; the steady cap applies once joined.
+pub const MAX_QUEUED_MESSAGES: usize = 1800;
+pub const MAX_QUEUED_BYTES: usize = 24 << 20;
+pub const MAX_JOINING_BYTES: usize = MAX_FRAME_BYTES + wire::MAX_PIECE;
+
+/// The most a link applies in one [`WireLink::pump`] after its first
+/// message, about 16 ms of work at the rate measured above: what's left
+/// waits for the next frame rather than stalling this one.
+pub const PUMP_BYTES: usize = 2 << 20;
 
 /// Why the page closes a session it stopped reading, with [`POLICY`] so
 /// it joins again, as when the agent's own queue overflows.
 pub const FELL_BEHIND: &str = "Rook fell behind the server";
+
+/// Why the page closes a session one of whose messages it couldn't read
+/// (a `Blob` that failed or took too long), with [`SEND_FAILED`] so it
+/// joins again: without it the replication stream has a gap.
+pub const UNREADABLE: &str = "a message from the server couldn't be read";
 
 impl Message {
     fn bytes(&self) -> usize {
@@ -82,121 +96,189 @@ impl Message {
     }
 }
 
-/// What the page's socket delivered, put into the [`Inbound`] queue in the
-/// order it arrived, though some of it is read later than the rest: a
-/// socket may deliver binary messages as `Blob`s, which are read
-/// asynchronously, so what follows one waits for it ([`hold`](Self::hold)
-/// and [`fill`](Self::fill)). The queue is bounded
-/// ([`MAX_QUEUED_MESSAGES`]); nothing is queued after the socket closed.
-#[derive(Debug, Default)]
-pub struct Arrivals {
-    inbound: Inbound,
-    /// Messages behind one still being read, oldest first.
-    held: VecDeque<Held>,
-    /// The ticket of `held`'s first entry.
+/// What the page's socket delivered and the session hasn't read yet, in
+/// the order it arrived, though some of it is read later than the rest:
+/// a socket may deliver binary messages as `Blob`s, read asynchronously,
+/// so a message waits for those before it ([`hold`](Self::hold) and
+/// [`fill`](Self::fill)), its size counted from when it arrived.
+///
+/// Bounded ([`MAX_QUEUED_MESSAGES`], [`MAX_QUEUED_BYTES`], counted as
+/// messages come and go): past either, or when a message can't be read,
+/// the queue is emptied and ends with a close that joins again, and the
+/// socket should be closed too ([`Arrived::Failed`]). Nothing is queued
+/// after a close, and a close doesn't wait for reads still pending.
+#[derive(Debug)]
+pub struct Queue {
+    slots: VecDeque<Slot>,
+    /// The ticket of `slots`' first entry.
     first: u64,
+    /// Bytes in `slots`, those being read as their size when they came.
+    bytes: usize,
+    max_bytes: usize,
     closed: bool,
 }
 
-/// A message [`Arrivals`] holds back.
 #[derive(Debug)]
-enum Held {
-    /// Still being read.
-    Reading,
-    /// Read: the message, or `None` if it couldn't be.
-    Read(Option<Message>),
+enum Slot {
+    Ready(Message),
+    /// Being read; this many bytes.
+    Reading(usize),
 }
 
-/// What [`Arrivals`] did with a message.
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            slots: VecDeque::new(),
+            first: 0,
+            bytes: 0,
+            max_bytes: MAX_JOINING_BYTES,
+            closed: false,
+        }
+    }
+}
+
+/// What a [`Queue`] did with a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrived {
-    /// Queued (or held behind one being read), or dropped as it came
-    /// after the close.
+    /// Queued (or reserved, while it's read), or dropped as it came after
+    /// the close.
     Kept,
-    /// The queue was full: it was emptied and ends with a close
-    /// ([`FELL_BEHIND`]); the socket should be closed too.
-    Overflowed,
+    /// The session failed (the queue was full, or a message couldn't be
+    /// read): the queue now ends with the close that joins again, and the
+    /// socket should be closed.
+    Failed,
 }
 
-impl Arrivals {
-    /// The queue the session reads.
-    pub fn inbound(&self) -> Inbound {
-        self.inbound.clone()
-    }
-
+impl Queue {
     /// Whether the queue ends with a close: nothing more is queued.
     pub fn closed(&self) -> bool {
         self.closed
     }
 
+    /// Messages queued or being read.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Bytes queued or being read.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The session joined: from now on the steady cap applies.
+    pub fn joined(&mut self) {
+        self.max_bytes = MAX_QUEUED_BYTES;
+    }
+
+    /// The oldest message, if it has been read.
+    pub fn pop_front(&mut self) -> Option<Message> {
+        if !matches!(self.slots.front(), Some(Slot::Ready(_))) {
+            return None;
+        }
+        let Some(Slot::Ready(message)) = self.slots.pop_front() else {
+            return None;
+        };
+        self.first += 1;
+        self.bytes -= message.bytes();
+        Some(message)
+    }
+
     /// Take `message`, which arrived now.
     pub fn deliver(&mut self, message: Message) -> Arrived {
-        if self.held.is_empty() {
-            self.queue(message)
-        } else {
-            self.held.push_back(Held::Read(Some(message)));
-            Arrived::Kept
-        }
-    }
-
-    /// Note that a message arrived now that is read later: a ticket for
-    /// [`fill`](Self::fill).
-    pub fn hold(&mut self) -> u64 {
-        self.held.push_back(Held::Reading);
-        self.first + self.held.len() as u64 - 1
-    }
-
-    /// The message `ticket` was held for has been read (`None` if it
-    /// couldn't be): it, and what waited behind it, are queued.
-    pub fn fill(&mut self, ticket: u64, message: Option<Message>) -> Arrived {
-        let Some(at) = ticket.checked_sub(self.first) else {
-            return Arrived::Kept;
-        };
-        match self.held.get_mut(at as usize) {
-            Some(slot @ Held::Reading) => *slot = Held::Read(message),
-            _ => return Arrived::Kept,
-        }
-        let mut arrived = Arrived::Kept;
-        while let Some(Held::Read(_)) = self.held.front() {
-            let Some(Held::Read(message)) = self.held.pop_front() else {
-                break;
-            };
-            self.first += 1;
-            // One that couldn't be read is left out: the session then
-            // fails on the gap (a batch it can't apply), as on any bad
-            // frame.
-            if let Some(message) = message
-                && self.queue(message) == Arrived::Overflowed
-            {
-                arrived = Arrived::Overflowed;
-            }
-        }
-        arrived
-    }
-
-    fn queue(&mut self, message: Message) -> Arrived {
         if self.closed {
             return Arrived::Kept;
         }
-        let mut inbound = self.inbound.borrow_mut();
-        let closing = matches!(message, Message::Closed { .. });
-        let bytes: usize = inbound.iter().map(Message::bytes).sum();
-        if !closing
-            && (inbound.len() >= MAX_QUEUED_MESSAGES || bytes + message.bytes() > MAX_QUEUED_BYTES)
-        {
-            inbound.clear();
-            inbound.push_back(Message::Closed {
-                code: POLICY,
-                reason: FELL_BEHIND.to_owned(),
-            });
+        if let Message::Closed { .. } = message {
+            // The session is over: reads still pending (and what came
+            // after them) would be joined again anyway.
+            if let Some(at) = self
+                .slots
+                .iter()
+                .position(|s| matches!(s, Slot::Reading(_)))
+            {
+                for slot in self.slots.drain(at..) {
+                    self.bytes -= match slot {
+                        Slot::Ready(m) => m.bytes(),
+                        Slot::Reading(n) => n,
+                    };
+                }
+            }
             self.closed = true;
-            self.first += self.held.len() as u64;
-            self.held.clear();
-            return Arrived::Overflowed;
+            self.push(message);
+            return Arrived::Kept;
         }
-        self.closed = closing;
-        inbound.push_back(message);
+        if !self.fits(message.bytes()) {
+            return self.fail(POLICY, FELL_BEHIND);
+        }
+        self.push(message);
         Arrived::Kept
+    }
+
+    /// Note that a message of `bytes` arrived now that is read later: a
+    /// ticket for [`fill`](Self::fill), or `None` if the session failed
+    /// (it doesn't fit) or is closed.
+    pub fn hold(&mut self, bytes: usize) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        if !self.fits(bytes) {
+            self.fail(POLICY, FELL_BEHIND);
+            return None;
+        }
+        self.slots.push_back(Slot::Reading(bytes));
+        self.bytes += bytes;
+        Some(self.first + self.slots.len() as u64 - 1)
+    }
+
+    /// The message `ticket` was held for has been read, or couldn't be
+    /// (`None`: an error, or it took too long), which fails the session.
+    pub fn fill(&mut self, ticket: u64, message: Option<Message>) -> Arrived {
+        if self.closed {
+            return Arrived::Kept;
+        }
+        let Some(at) = ticket.checked_sub(self.first) else {
+            return Arrived::Kept;
+        };
+        let at = at as usize;
+        let Some(&Slot::Reading(reserved)) = self.slots.get(at) else {
+            return Arrived::Kept;
+        };
+        let Some(message) = message else {
+            return self.fail(SEND_FAILED, UNREADABLE);
+        };
+        self.bytes = self.bytes - reserved + message.bytes();
+        self.slots[at] = Slot::Ready(message);
+        if self.bytes > self.max_bytes {
+            return self.fail(POLICY, FELL_BEHIND);
+        }
+        Arrived::Kept
+    }
+
+    /// Whether one more message of `bytes` fits.
+    fn fits(&self, bytes: usize) -> bool {
+        self.slots.len() < MAX_QUEUED_MESSAGES && self.bytes + bytes <= self.max_bytes
+    }
+
+    fn push(&mut self, message: Message) {
+        self.bytes += message.bytes();
+        self.slots.push_back(Slot::Ready(message));
+    }
+
+    /// End the session: the queue is emptied and holds only the close.
+    fn fail(&mut self, code: u16, reason: &str) -> Arrived {
+        self.first += self.slots.len() as u64;
+        self.slots.clear();
+        self.bytes = 0;
+        self.push(Message::Closed {
+            code,
+            reason: reason.to_owned(),
+        });
+        self.closed = true;
+        Arrived::Failed
     }
 }
 
@@ -388,6 +470,7 @@ impl Joining {
                             )));
                         }
                     };
+                    self.inbound.borrow_mut().joined();
                     let link = WireLink {
                         inbound: self.inbound,
                         sink: self.sink,
@@ -456,14 +539,19 @@ impl Link for WireLink {
         self.outbox.push(msg);
     }
 
-    /// Everything that arrived, applied whatever the time: the server
+    /// What arrived (up to [`PUMP_BYTES`]), applied whatever the time: the server
     /// keeps its own clock, and the client steps by the page's.
     fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>) {
         self.unsent += dt;
-        loop {
+        // At most [`PUMP_BYTES`] a call: a backlog is applied over a few
+        // frames, and one too long to catch up on fails the session as it
+        // arrives ([`Queue`]).
+        let mut applied = 0;
+        while applied < PUMP_BYTES {
             let Some(message) = self.inbound.borrow_mut().pop_front() else {
                 return;
             };
+            applied += message.bytes().max(1);
             match message {
                 Message::Text(text) => {
                     self.traffic.down += text.len() as u64;

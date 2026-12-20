@@ -172,6 +172,9 @@ struct App {
     listeners: Vec<DomListener>,
     /// [`RookWeb::dispose`] was called: the frame loop stops.
     disposed: bool,
+    /// Why nothing can play any more, if it can't: disposed, or the GPU
+    /// gone for good. `connect` and `play_local` refuse with it.
+    stopped: Option<Stopped>,
     /// Input since the last frame, applied as it starts.
     events: Vec<InputEvent>,
     /// Keys and buttons the game was told are down.
@@ -220,6 +223,25 @@ const STABLE_MS: f64 = 10_000.0;
 /// again), and how long without a frame counts as that.
 const BACKGROUND_MS: i32 = 1000;
 const NO_FRAMES_MS: f64 = 500.0;
+
+/// Why a [`RookWeb`] can't play any more: what `connect` and
+/// `play_local` throw, a JavaScript `Error` named [`name`](Self::name).
+#[derive(Debug, Clone)]
+struct Stopped {
+    name: &'static str,
+    message: String,
+}
+
+impl Stopped {
+    /// [`RookWeb::dispose`] was called.
+    const DISPOSED: &'static str = "RookDisposed";
+    /// Drawing failed for good ([`recover`] ran out).
+    const GPU_LOST: &'static str = "RookStopped";
+
+    fn error(&self) -> JsValue {
+        named_error(self.name, &self.message)
+    }
+}
 
 /// The game in a page: made by [`RookWeb::start`], which keeps drawing
 /// it into the canvas until the page closes.
@@ -328,6 +350,7 @@ impl RookWeb {
             chat: Vec::new(),
             listeners: Vec::new(),
             disposed: false,
+            stopped: None,
             events: Vec::new(),
             held: Held::default(),
             lock: MouseLock::Free,
@@ -359,6 +382,10 @@ impl RookWeb {
         app.surface = None;
         app.status = None;
         app.disposed = true;
+        app.stopped = Some(Stopped {
+            name: Stopped::DISPOSED,
+            message: "This Rook was disposed: create another (RookWeb.create) to play.".into(),
+        });
         if let Some(document) = document()
             && app.locked
         {
@@ -376,6 +403,9 @@ impl RookWeb {
     /// Play the sample world in Play mode, its server in the page.
     pub fn play_local(&self) -> Result<(), JsValue> {
         let mut app = self.app.borrow_mut();
+        if let Some(stopped) = &app.stopped {
+            return Err(stopped.error());
+        }
         app.leave();
         let load_start = now_ms();
         let play = crate::play_sample(&app.options).map_err(js_error)?;
@@ -398,6 +428,14 @@ impl RookWeb {
     /// first ([`disconnect`](Self::disconnect)). The game starts once the
     /// server's world arrives; [`status`](Self::status) says how joining
     /// goes.
+    ///
+    /// Throws, closing `socket`, when this Rook can't play any more: an
+    /// `Error` named `RookDisposed` after [`dispose`](Self::dispose), or
+    /// `RookStopped` once drawing failed for good (the GPU lost and not
+    /// made again); its message says so, for the page to show. A
+    /// `TypeError` if `socket` lacks `send`, `close` or
+    /// `addEventListener`. [`play_local`](Self::play_local) throws the
+    /// same two.
     pub fn connect(
         &self,
         socket: &JsValue,
@@ -405,6 +443,11 @@ impl RookWeb {
         reopen: Option<js_sys::Function>,
     ) -> Result<(), JsValue> {
         let mut app = self.app.borrow_mut();
+        if let Some(stopped) = &app.stopped {
+            // Nothing would show the game: the socket is closed unused.
+            crate::socket::close_socket(socket, None);
+            return Err(stopped.error());
+        }
         app.leave();
         app.game = None;
         let socket = match Socket::attach(socket.clone()) {
@@ -669,7 +712,11 @@ fn run_background(app: Rc<RefCell<App>>) {
     let interval: Rc<RefCell<Option<i32>>> = Rc::default();
     let handle = interval.clone();
     let tick = Closure::<dyn FnMut()>::new(move || {
-        if app.borrow().disposed {
+        let done = {
+            let a = app.borrow();
+            a.disposed || a.stopped.is_some()
+        };
+        if done {
             if let (Some(window), Some(id)) = (web_sys::window(), handle.borrow_mut().take()) {
                 window.clear_interval_with_handle(id);
             }
@@ -689,7 +736,7 @@ fn run_background(app: Rc<RefCell<App>>) {
         )
     {
         *interval.borrow_mut() = Some(id);
-        // The interval holds it until the page is disposed.
+        // The interval holds it until the page is disposed or stops.
         tick.forget();
     }
 }
@@ -706,15 +753,22 @@ fn request_frame(f: &Closure<dyn FnMut(f64)>) {
 async fn recover(app: Rc<RefCell<App>>, why: String) {
     let canvas = {
         let mut a = app.borrow_mut();
+        if a.disposed {
+            return;
+        }
         a.surface = None;
         a.recoveries += 1;
         if a.recoveries > RECOVERIES {
             let message = format!("Rook stopped drawing: {why}. Reload the page to start again.");
             web_sys::console::error_1(&message.clone().into());
             // Nothing will show the game again: leave the server rather
-            // than stay in its world unseen.
+            // than stay in its world unseen, and refuse to join another.
             a.leave();
             a.game = None;
+            a.stopped = Some(Stopped {
+                name: Stopped::GPU_LOST,
+                message: message.clone(),
+            });
             a.status = Some(message);
             return;
         }
@@ -724,7 +778,12 @@ async fn recover(app: Rc<RefCell<App>>, why: String) {
         a.canvas.clone()
     };
     sleep_ms(RECOVERY_WAIT_MS).await;
+    if app.borrow().disposed {
+        return;
+    }
     match make_surface(&canvas).await {
+        // Disposed meanwhile: the new surface goes unused.
+        _ if app.borrow().disposed => {}
         Ok(surface) => {
             {
                 let mut guard = app.borrow_mut();
