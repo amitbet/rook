@@ -44,6 +44,9 @@ toml.workspace = true
 
 [dev-dependencies]
 rook-platform = { workspace = true, features = ["native"] }
+# The engine's tests run with wasm32's instance keys (rook-lua
+# `narrow-keys`), the narrower of the two.
+rook-lua = { workspace = true, features = ["narrow-keys"] }
 
 [features]
 # The terminal command bar (`repl` module): Luau typed at the terminal runs

@@ -78,6 +78,29 @@ pub enum Event {
         code: u16,
         reason: String,
     },
+    /// The server can't play with this client (its version): what to
+    /// tell the player. Joining again wouldn't help.
+    Incompatible(String),
+}
+
+/// What the page says when a server answers the join as a viewer's: one
+/// from before full clients (Rook Server 0.1 and 0.2) ignores
+/// `"client":"rook"` and welcomes without `"wire"`, then streams the
+/// viewer's frames, which aren't the wire's.
+pub const TOO_OLD: &str =
+    "This Rook Server is too old for Rook Client: update Rook Server to 0.3 or later.";
+
+/// Why a welcome means the server can't play with this client, if it
+/// does: it named no wire version (too old), or another one.
+fn incompatible(welcome: &Json) -> Option<String> {
+    match welcome["wire"].as_u64() {
+        None => Some(TOO_OLD.to_owned()),
+        Some(v) if v == u64::from(wire::VERSION) => None,
+        Some(v) => Some(format!(
+            "This Rook Server speaks wire protocol {v} and this Rook Client {}: update the older of the two.",
+            wire::VERSION
+        )),
+    }
 }
 
 /// The text that joins a game as `name`, as a full Rook client of this
@@ -192,7 +215,12 @@ impl Joining {
                     self.traffic.down += text.len() as u64;
                     let msg: Json = serde_json::from_str(&text).unwrap_or_default();
                     match msg["t"].as_str() {
-                        Some("welcome") => self.welcomed = true,
+                        Some("welcome") => {
+                            if let Some(why) = incompatible(&msg) {
+                                return JoinState::Failed(Event::Incompatible(why));
+                            }
+                            self.welcomed = true;
+                        }
                         Some("error") if !self.welcomed => {
                             let why = msg["message"].as_str().unwrap_or("refused").to_owned();
                             return JoinState::Failed(Event::Error(why));
@@ -224,6 +252,7 @@ impl Joining {
                         sink: self.sink,
                         joiner: self.joiner,
                         outbox: Vec::new(),
+                        unsent: 0.0,
                         events: self.events,
                         traffic: self.traffic,
                     };
@@ -244,8 +273,33 @@ pub struct WireLink {
     sink: Sink,
     joiner: Reassembler,
     outbox: Vec<ToServer>,
+    /// Seconds since the last frame went up.
+    unsent: f64,
     events: Vec<Event>,
     traffic: Traffic,
+}
+
+/// How often the client sends: the hosted server's tick (the agent's
+/// 30 Hz). The server reads what came at each tick, so frames sent more
+/// often only carry poses it never uses: of a part's poses only the
+/// newest goes ([`coalesce`]).
+pub const SEND_INTERVAL: f64 = 1.0 / 30.0;
+
+/// `outbox` with each part's poses but the newest dropped. Everything
+/// else keeps its order (clicks, remotes and tool moves all count).
+pub fn coalesce(outbox: &mut Vec<ToServer>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut keep: Vec<bool> = outbox
+        .iter()
+        .rev()
+        .map(|msg| match msg {
+            ToServer::Pose { part, .. } => seen.insert(*part),
+            _ => true,
+        })
+        .collect();
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    outbox.retain(|_| keep.next().unwrap_or(true));
 }
 
 impl std::fmt::Debug for WireLink {
@@ -263,7 +317,8 @@ impl Link for WireLink {
 
     /// Everything that arrived, applied whatever the time: the server
     /// keeps its own clock, and the client steps by the page's.
-    fn pump(&mut self, _dt: f64, inbox: &mut Vec<ToClient>) {
+    fn pump(&mut self, dt: f64, inbox: &mut Vec<ToClient>) {
+        self.unsent += dt;
         loop {
             let Some(message) = self.inbound.borrow_mut().pop_front() else {
                 return;
@@ -297,10 +352,16 @@ impl Link for WireLink {
         }
     }
 
+    /// Sends at most every [`SEND_INTERVAL`], the newest pose of each
+    /// part with everything else sent since.
     fn flush(&mut self) {
-        if self.outbox.is_empty() {
+        if self.outbox.is_empty() || self.unsent < SEND_INTERVAL {
             return;
         }
+        // On the server's cadence, without catching up after a long
+        // frame.
+        self.unsent = (self.unsent - SEND_INTERVAL).min(SEND_INTERVAL);
+        coalesce(&mut self.outbox);
         let frame = wire::encode_to_server(&self.outbox);
         self.outbox.clear();
         self.traffic.up += frame.len() as u64;

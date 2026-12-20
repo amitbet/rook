@@ -157,6 +157,10 @@ struct App {
     rejoin_wanted: bool,
     /// Chat and presence lines the page hasn't shown yet.
     chat: Vec<String>,
+    /// The page's DOM listeners, removed with it.
+    listeners: Vec<DomListener>,
+    /// [`RookWeb::dispose`] was called: the frame loop stops.
+    disposed: bool,
     /// Input since the last frame, applied as it starts.
     events: Vec<InputEvent>,
     /// Keys and buttons the game was told are down.
@@ -201,6 +205,14 @@ const REJOIN_WAIT_MS: i32 = 1000;
 #[derive(Debug)]
 pub struct RookWeb {
     app: Rc<RefCell<App>>,
+}
+
+/// A JavaScript `Error` named `name`, which a wrapper can tell apart
+/// (`error.name === "NoWebGPU"`).
+fn named_error(name: &str, message: &str) -> JsValue {
+    let error = js_sys::Error::new(message);
+    error.set_name(name);
+    error.into()
 }
 
 fn js_error(e: impl std::fmt::Display) -> JsValue {
@@ -264,11 +276,23 @@ impl RookWeb {
     /// [`play_local`](Self::play_local) or [`connect`](Self::connect).
     /// Fails if the browser has no WebGPU adapter.
     pub async fn create(canvas: HtmlCanvasElement) -> Result<RookWeb, JsValue> {
+        let has_gpu = web_sys::window()
+            .map(|w| js_sys::Reflect::get(&w.navigator(), &"gpu".into()))
+            .is_some_and(|gpu| gpu.is_ok_and(|g| !g.is_undefined() && !g.is_null()));
+        if !has_gpu {
+            return Err(named_error(
+                "NoWebGPU",
+                "Rook needs WebGPU, which this browser doesn't offer: use a recent Chrome, Edge, Safari or Firefox.",
+            ));
+        }
         crate::platform::install();
         load_fonts().await;
-        let surface = make_surface(&canvas)
-            .await
-            .map_err(|e| js_error(format!("Couldn't start drawing (WebGPU): {e}")))?;
+        let surface = make_surface(&canvas).await.map_err(|e| {
+            named_error(
+                "NoWebGPU",
+                &format!("Couldn't start drawing with WebGPU: {e}"),
+            )
+        })?;
         let gpu = surface.renderer().gpu().to_owned();
         console::print_message(rook_lua::MessageType::Info, &format!("GPU: {gpu}"));
         // The device opens with the first sound, and plays once the
@@ -283,6 +307,8 @@ impl RookWeb {
             rejoins: 0,
             rejoin_wanted: false,
             chat: Vec::new(),
+            listeners: Vec::new(),
+            disposed: false,
             events: Vec::new(),
             held: Held::default(),
             lock: MouseLock::Free,
@@ -295,9 +321,31 @@ impl RookWeb {
             clock: 0.0,
             stats: Stats::default(),
         }));
-        listen(&app, &canvas)?;
+        let listeners = listen(&app, &canvas)?;
+        app.borrow_mut().listeners = listeners;
         run_frames(app.clone());
         Ok(RookWeb { app })
+    }
+
+    /// Stop: the socket closes, the game and its world go, the page's
+    /// listeners are removed, the frame loop ends and the GPU device is
+    /// let go. The canvas stays the page's; nothing else works after.
+    pub fn dispose(&self) {
+        let mut app = self.app.borrow_mut();
+        if let Some(connection) = app.connection.take() {
+            connection.socket.close();
+        }
+        app.game = None;
+        app.audio = None;
+        app.listeners.clear();
+        app.surface = None;
+        app.status = None;
+        app.disposed = true;
+        if let Some(document) = document()
+            && app.locked
+        {
+            document.exit_pointer_lock();
+        }
     }
 
     /// [`create`](Self::create), then [`play_local`](Self::play_local).
@@ -336,6 +384,13 @@ impl RookWeb {
     ) -> Result<(), JsValue> {
         let socket = Socket::attach(socket)?;
         let mut app = self.app.borrow_mut();
+        // Another server (or the same again): the old socket closes, its
+        // world goes, and the new one's Joined builds the next.
+        if let Some(old) = app.connection.take() {
+            old.socket.close();
+        }
+        app.release_all();
+        app.events.clear();
         app.game = None;
         app.rejoins = 0;
         app.status = Some(format!("Joining as {name}…"));
@@ -464,8 +519,9 @@ impl RookWeb {
     }
 }
 
-/// Fetch Rook's own fonts from beside the page (`fonts/`, which build.sh
-/// copies there) and hand them to the content resolver, so GUI text
+/// Fetch Rook's own fonts from beside the module (`fonts/`, which
+/// build.sh copies there; relative to the module's URL, not the page's,
+/// so a wrapper page elsewhere finds them) and hand them to the content resolver, so GUI text
 /// draws. Kept out of the module: they're half a megabyte compressed,
 /// and the browser caches them on their own. Without them the game
 /// still runs, with no text.
@@ -477,7 +533,12 @@ async fn load_fonts() {
     // All asked for at once, then taken in turn.
     let requests: Vec<_> = FONT_FILES
         .iter()
-        .map(|name| (name, window.fetch_with_str(&format!("fonts/{name}"))))
+        .map(|name| {
+            (
+                name,
+                window.fetch_with_str(&format!("{}fonts/{name}", module_folder())),
+            )
+        })
         .collect();
     let mut missing = Vec::new();
     for (name, request) in requests {
@@ -488,6 +549,23 @@ async fn load_fonts() {
     }
     if !missing.is_empty() {
         tracing::warn!(target: "content", "fonts didn't load, so GUI text won't draw: {}", missing.join(", "));
+    }
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// The glue module's URL (`import.meta.url`).
+    #[wasm_bindgen(thread_local_v2, js_namespace = ["import", "meta"], js_name = url)]
+    static MODULE_URL: String;
+}
+
+/// The folder the module was loaded from, ending in `/`.
+fn module_folder() -> String {
+    let url = MODULE_URL.with(String::clone);
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    match url.rfind('/') {
+        Some(slash) => url[..=slash].to_owned(),
+        None => String::new(),
     }
 }
 
@@ -515,6 +593,11 @@ fn run_frames(app: Rc<RefCell<App>>) {
     let tick: Rc<RefCell<Option<Tick>>> = Rc::new(RefCell::new(None));
     let next = tick.clone();
     *tick.borrow_mut() = Some(Closure::new(move |now: f64| {
+        if app.borrow().disposed {
+            // The closure lets go of itself, and with it the app.
+            next.borrow_mut().take();
+            return;
+        }
         let broken = app.borrow_mut().frame(now);
         if std::mem::take(&mut app.borrow_mut().rejoin_wanted) {
             wasm_bindgen_futures::spawn_local(rejoin(app.clone()));
@@ -709,6 +792,14 @@ impl App {
                     self.connection = None;
                 } else {
                     self.chat.push(format!("[server] {why}"));
+                }
+            }
+            Event::Incompatible(why) => {
+                web_sys::console::warn_1(&format!("Rook: {why}").into());
+                self.status = Some(why);
+                self.game = None;
+                if let Some(connection) = self.connection.take() {
+                    connection.socket.close();
                 }
             }
             Event::Closed { code, reason } => {
@@ -944,7 +1035,8 @@ fn roblox_button(e: &MouseEvent) -> Option<u8> {
 /// isn't the game's. Whatever is held is let go when the page stops
 /// hearing about it: the canvas or the window loses focus, or the tab is
 /// hidden; a button let go outside the canvas comes from the window.
-fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsValue> {
+fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<Vec<DomListener>, JsValue> {
+    let mut listeners = Vec::new();
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     canvas.set_tab_index(0);
@@ -952,7 +1044,7 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
 
     for (kind, down) in [("keydown", true), ("keyup", false)] {
         let app = app.clone();
-        on(canvas, kind, move |e: KeyboardEvent| {
+        on(&mut listeners, canvas, kind, move |e: KeyboardEvent| {
             let Some(code) = crate::keys::roblox_key(&e.code()) else {
                 return;
             };
@@ -972,7 +1064,7 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
     {
         let app = app.clone();
         let target = canvas.clone();
-        on(canvas, "mousedown", move |e: MouseEvent| {
+        on(&mut listeners, canvas, "mousedown", move |e: MouseEvent| {
             let _ = target.focus();
             let Some(button) = roblox_button(&e) else {
                 return;
@@ -991,7 +1083,7 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
         // From the window, so a button let go outside the canvas comes
         // up too; one the canvas didn't see go down is dropped (`Held`).
         let app = app.clone();
-        on(&window, "mouseup", move |e: MouseEvent| {
+        on(&mut listeners, &window, "mouseup", move |e: MouseEvent| {
             let Some(button) = roblox_button(&e) else {
                 return;
             };
@@ -1004,7 +1096,7 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
     {
         let app = app.clone();
         let target = canvas.clone();
-        on(canvas, "mousemove", move |e: MouseEvent| {
+        on(&mut listeners, canvas, "mousemove", move |e: MouseEvent| {
             let mut app = app.borrow_mut();
             let scale = canvas_scale(&target);
             let event = if app.lock == MouseLock::Free {
@@ -1023,7 +1115,7 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
     }
     {
         let app = app.clone();
-        on(canvas, "wheel", move |e: WheelEvent| {
+        on(&mut listeners, canvas, "wheel", move |e: WheelEvent| {
             e.prevent_default();
             let steps = wheel_steps(e.delta_y(), e.delta_mode());
             if steps != 0.0 {
@@ -1033,32 +1125,49 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
             }
         })?;
     }
-    on(canvas, "contextmenu", |e: MouseEvent| e.prevent_default())?;
+    on(&mut listeners, canvas, "contextmenu", |e: MouseEvent| {
+        e.prevent_default()
+    })?;
     for (kind, focused) in [("focus", true), ("blur", false)] {
         let app = app.clone();
-        on(canvas, kind, move |_: web_sys::FocusEvent| {
-            let mut app = app.borrow_mut();
-            if !focused {
-                app.release_all();
-            }
-            app.events.push(InputEvent::Focus { focused });
-        })?;
+        on(
+            &mut listeners,
+            canvas,
+            kind,
+            move |_: web_sys::FocusEvent| {
+                let mut app = app.borrow_mut();
+                if !focused {
+                    app.release_all();
+                }
+                app.events.push(InputEvent::Focus { focused });
+            },
+        )?;
     }
     {
         // Another window or app took focus (the canvas may not hear).
         let app = app.clone();
-        on(&window, "blur", move |_: web_sys::FocusEvent| {
-            app.borrow_mut().release_all();
-        })?;
+        on(
+            &mut listeners,
+            &window,
+            "blur",
+            move |_: web_sys::FocusEvent| {
+                app.borrow_mut().release_all();
+            },
+        )?;
     }
     {
         let app = app.clone();
         let doc = document.clone();
-        on(&document, "visibilitychange", move |_: web_sys::Event| {
-            if doc.visibility_state() == web_sys::VisibilityState::Hidden {
-                app.borrow_mut().release_all();
-            }
-        })?;
+        on(
+            &mut listeners,
+            &document,
+            "visibilitychange",
+            move |_: web_sys::Event| {
+                if doc.visibility_state() == web_sys::VisibilityState::Hidden {
+                    app.borrow_mut().release_all();
+                }
+            },
+        )?;
     }
     {
         // The browser says whether the lock took, or ended (Escape):
@@ -1066,27 +1175,63 @@ fn listen(app: &Rc<RefCell<App>>, canvas: &HtmlCanvasElement) -> Result<(), JsVa
         let app = app.clone();
         let doc = document.clone();
         let target = canvas.clone();
-        on(&document, "pointerlockchange", move |_: web_sys::Event| {
-            let locked = doc
-                .pointer_lock_element()
-                .is_some_and(|e| e.is_same_node(Some(target.as_ref())));
-            app.borrow_mut().locked = locked;
-        })?;
+        on(
+            &mut listeners,
+            &document,
+            "pointerlockchange",
+            move |_: web_sys::Event| {
+                let locked = doc
+                    .pointer_lock_element()
+                    .is_some_and(|e| e.is_same_node(Some(target.as_ref())));
+                app.borrow_mut().locked = locked;
+            },
+        )?;
     }
     {
         let app = app.clone();
-        on(&document, "pointerlockerror", move |_: web_sys::Event| {
-            app.borrow_mut().locked = false;
-            tracing::debug!("the browser refused the pointer lock");
-        })?;
+        on(
+            &mut listeners,
+            &document,
+            "pointerlockerror",
+            move |_: web_sys::Event| {
+                app.borrow_mut().locked = false;
+                tracing::debug!("the browser refused the pointer lock");
+            },
+        )?;
     }
-    Ok(())
+    Ok(listeners)
 }
 
-/// Call `f` with each `kind` event on `target`, for the page's life.
+/// A DOM listener the page added, removed when dropped
+/// ([`RookWeb::dispose`]).
+struct DomListener {
+    target: web_sys::EventTarget,
+    kind: &'static str,
+    closure: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl std::fmt::Debug for DomListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DomListener")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DomListener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.kind, self.closure.as_ref().unchecked_ref());
+    }
+}
+
+/// Call `f` with each `kind` event on `target` until the listener in
+/// `listeners` is dropped.
 fn on<E: JsCast + 'static>(
+    listeners: &mut Vec<DomListener>,
     target: &web_sys::EventTarget,
-    kind: &str,
+    kind: &'static str,
     mut f: impl FnMut(E) + 'static,
 ) -> Result<(), JsValue> {
     let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
@@ -1095,7 +1240,10 @@ fn on<E: JsCast + 'static>(
         }
     });
     target.add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())?;
-    // The page keeps listening until it closes.
-    closure.forget();
+    listeners.push(DomListener {
+        target: target.clone(),
+        kind,
+        closure,
+    });
     Ok(())
 }

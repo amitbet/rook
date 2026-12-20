@@ -289,6 +289,26 @@ fn stale_ids_never_alias() {
     assert_eq!(InstanceId::from_ref(b.to_ref()), b);
 }
 
+/// A slot names the instance living in it now: a freed one's slot, taken
+/// again, names its new instance (the version tells them apart, which a
+/// 32-bit Luau key can't hold).
+#[test]
+fn a_slot_names_its_live_instance() {
+    let mut dom = Dom::new();
+    let a = part(&mut dom, "A");
+    assert_eq!(dom.id_at_slot(slot_of(a)), Some(a));
+    dom.destroy(a).unwrap();
+    assert_eq!(dom.id_at_slot(slot_of(a)), Some(a), "destroyed, not freed");
+    collect(&mut dom);
+    assert_eq!(dom.id_at_slot(slot_of(a)), None);
+    let b = part(&mut dom, "B");
+    assert_eq!(slot_of(b), slot_of(a), "the slot is taken again");
+    assert_eq!(dom.id_at_slot(slot_of(b)), Some(b));
+    let copy = dom.clone_instance(b).unwrap();
+    assert_eq!(dom.id_at_slot(slot_of(copy)), Some(copy));
+    assert_eq!(dom.id_at_slot(slot_of(dom.root())), Some(dom.root()));
+}
+
 #[test]
 fn collects_destroyed_instances_nothing_holds() {
     let mut dom = Dom::new();

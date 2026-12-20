@@ -104,7 +104,9 @@ impl Socket {
 }
 
 impl Drop for Socket {
+    /// Stops listening; the socket closes too (the page is done with it).
     fn drop(&mut self) {
+        self.close();
         for (kind, listener) in &self.listeners {
             let _ = self
                 .ws

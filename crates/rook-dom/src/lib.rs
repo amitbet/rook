@@ -117,6 +117,9 @@ pub struct Dom {
     /// it past its `Collected`.
     #[cfg(debug_assertions)]
     freed: rustc_hash::FxHashSet<InstanceId>,
+    /// The live instance in each arena slot ([`Dom::id_at_slot`]), null
+    /// where the slot is free.
+    by_slot: Vec<InstanceId>,
 }
 
 impl Dom {
@@ -130,7 +133,10 @@ impl Dom {
         let mut root_inst = Instance::new(data_model, "Game".to_owned());
         root_inst.parent_locked = true;
         let root = instances.insert(root_inst);
+        let mut by_slot = Vec::new();
+        note_slot(&mut by_slot, root, root);
         Self {
+            by_slot,
             db,
             instances,
             root,
@@ -221,7 +227,7 @@ impl Dom {
     /// Whether scripts may create the class is the caller's decision.
     pub fn create(&mut self, class: ClassId) -> InstanceId {
         let name = self.db.class(class).name.to_owned();
-        let id = self.instances.insert(Instance::new(class, name));
+        let id = self.insert(Instance::new(class, name));
         self.journal.push(Change::Created(id));
         self.note_class(id);
         id
@@ -237,9 +243,27 @@ impl Dom {
             .id;
         let mut inst = Instance::new(base, class_name.to_owned());
         inst.unknown_class = Some(class_name.into());
-        let id = self.instances.insert(inst);
+        let id = self.insert(inst);
         self.journal.push(Change::Created(id));
         id
+    }
+
+    /// Put `inst` in the arena.
+    pub(crate) fn insert(&mut self, inst: Instance) -> InstanceId {
+        let id = self.instances.insert(inst);
+        note_slot(&mut self.by_slot, id, id);
+        id
+    }
+
+    /// The live instance in arena slot `slot` (the low 32 bits of an id's
+    /// [`InstanceRef`]), if one is there. Where a pointer is 32 bits wide
+    /// (wasm32), Luau's light userdata keys can hold only the slot, not
+    /// the version an [`InstanceId`] also carries, so the script runtime
+    /// finds the instance by its slot: a slot holds one live instance at
+    /// a time, and an instance is freed only once no script holds it.
+    pub fn id_at_slot(&self, slot: u32) -> Option<InstanceId> {
+        let id = *self.by_slot.get(slot as usize)?;
+        (!id.is_null()).then_some(id)
     }
 
     pub fn create_by_name(&mut self, class: &str) -> Result<InstanceId, DomError> {
@@ -331,3 +355,17 @@ impl Default for Dom {
 
 #[cfg(test)]
 mod tests;
+
+/// The arena slot of `id`: the low half of its [`InstanceRef`].
+pub fn slot_of(id: InstanceId) -> u32 {
+    (id.to_ref().0 & 0xffff_ffff) as u32
+}
+
+/// Record that `slot_id`'s slot holds `now` (null: it's free).
+fn note_slot(by_slot: &mut Vec<InstanceId>, slot_id: InstanceId, now: InstanceId) {
+    let slot = slot_of(slot_id) as usize;
+    if by_slot.len() <= slot {
+        by_slot.resize(slot + 1, InstanceId::null());
+    }
+    by_slot[slot] = now;
+}

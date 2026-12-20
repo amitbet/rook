@@ -29,6 +29,7 @@ A wrapper (the DynApp page) drives the module itself:
 import init, { RookWeb } from "./rook_web.js";
 await init();
 const rook = await RookWeb.create(canvas);       // GPU, fonts, input, frame loop
+                                                 // rejects with error.name "NoWebGPU"
 const open = () => appShell.servers.websocket({ api: "amit-bet/rook", path: "/play" });
 rook.connect(await open(), "Ann", open);         // socket: open, binaryType arraybuffer
 // or: rook.play_local();
@@ -38,6 +39,18 @@ setInterval(() => {
 }, 250);
 chatInput.onchange = () => rook.chat(chatInput.value);
 ```
+
+Nothing reads the page's URL: fonts come from `fonts/` beside the
+module (`import.meta.url`), so a wrapper page can live anywhere.
+`connect` again (another server) closes the old socket, drops its world
+and builds the next from the new `Joined`; `rook.dispose()` closes the
+socket, drops the game, removes the page's listeners, ends the frame
+loop and lets go of the GPU.
+
+A server from before full clients (Rook Server 0.1/0.2) answers the
+join with a viewer's welcome (no `wire`): joining fails at once with
+the status "This Rook Server is too old for Rook Client: update Rook
+Server to 0.3 or later." and the socket closes (no rejoining).
 
 `connect(socket, name, reopen?)`: `reopen` is `() => Promise<WebSocket>`;
 with it, a close the server means as "join again" (4001 world replaced,
@@ -72,9 +85,10 @@ of what was held. Enter sends `{"t":"chat","text"}`, Escape cancels.
   error), then the binary `Joined` (every binary message goes through a
   `wire::Reassembler`, so a large world's pieces join), which builds the
   client. Then each binary frame is a tick's `ToClient` batch, applied
-  as it arrives; the client steps by the page's frame time and sends one
-  `encode_to_server` frame per step when it has anything (60 Hz while
-  walking). Chat and presence are text. `src/net/tests.rs` runs two page
+  as it arrives; the client steps by the page's frame time and sends at
+  the server's tick rate (30 Hz), one `encode_to_server` frame with each
+  part's newest pose and everything else in order (2.3 KiB/s up while
+  walking, from 4.6). Chat and presence are text. `src/net/tests.rs` runs two page
   clients against the hosted server's own `Game` natively.
 - **The `Link` seam** (`src/link.rs`). The client side (`src/play.rs`)
   only consumes what a server sends a joined player (`Joined`, then
@@ -245,7 +259,5 @@ and its depth format is chosen once at setup.
   client treats assemblies it doesn't own as fixed, so the character
   stops against them (natively too). A viewer's server-walked character
   does push them.
-- Poses go up at the client's step rate (60 Hz); 30 Hz, the server's
-  tick, would halve the upstream.
 - A `fetch` network for HttpService and assets, and the system
   clipboard.

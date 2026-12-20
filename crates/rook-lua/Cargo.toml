@@ -35,3 +35,8 @@ zstd.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Instance keys hold only the arena slot, as they must where pointers
+# are 32 bits (wasm32): natively, for tests of that path.
+narrow-keys = []

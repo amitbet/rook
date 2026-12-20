@@ -392,7 +392,7 @@ impl Dom {
         let tags = src.tags.clone();
         copy.parent = parent;
         let children = src.children.as_slice().to_vec();
-        let new = self.instances.insert(copy);
+        let new = self.insert(copy);
         if let Some(voxels) = self.voxels.get(&id).cloned() {
             self.voxels.insert(new, voxels);
         }

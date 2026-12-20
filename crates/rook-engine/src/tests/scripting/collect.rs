@@ -86,3 +86,53 @@ fn kept_children_do_not_hold_what_left() {
     assert_eq!(lines(&s), ["1"]);
     assert_eq!(s.runtime.world().dom.len(), before);
 }
+
+/// Instances made in the slots of freed ones are a script's to use. Where
+/// an instance's Luau key holds only its slot (wasm32), the key used to
+/// lose the version, so the new instance read as stale: every input after
+/// a while in the browser ("KeyCode is not a valid member of <stale>").
+/// The engine's tests use those keys (rook-lua `narrow-keys`).
+#[test]
+fn instances_in_reused_slots_read_as_themselves() {
+    let mut s = Server::new(&Options::default()).unwrap();
+    s.start();
+    s.runtime
+        .run_source(
+            "Churn",
+            r#"
+            for i = 1, 50 do
+                local p = Instance.new("Part")
+                p.Parent = workspace
+                p:Destroy()
+            end
+            "#,
+            None,
+        )
+        .unwrap();
+    let before = s.runtime.world().dom.len();
+    for _ in 0..3 {
+        s.runtime.lua().gc_collect().unwrap();
+        s.run_for(0.1);
+    }
+    assert!(s.runtime.world().dom.len() < before, "the parts were freed");
+    s.runtime
+        .run_source(
+            "Reuse",
+            r#"
+            local made = {}
+            for i = 1, 50 do
+                local p = Instance.new("Part")
+                p.Name = "Again" .. i
+                p.Parent = workspace
+                made[i] = p
+            end
+            for i, p in made do
+                assert(p.Name == "Again" .. i, p.Name)
+                assert(p.Parent == workspace)
+                assert(workspace:FindFirstChild("Again" .. i) == p)
+            end
+            "#,
+            None,
+        )
+        .unwrap();
+}

@@ -168,11 +168,17 @@ fn two_clients_play_together() {
         .play(ann)
         .character_position()
         .expect("Ann's character");
+    let up_before = world.play(ann).traffic().expect("a wire link counts").up;
     world.play(ann).input(InputEvent::Key {
         code: "W".into(),
         down: true,
     });
     world.run(1.5);
+    let up = world.play(ann).traffic().expect("a wire link counts").up - up_before;
+    eprintln!("UP while walking: {:.0} B/s", up as f64 / 1.5);
+    // One frame a server tick (30 Hz), each the newest pose: about 80
+    // bytes, so under 2 KB/s (a pose every client step was 2.5 KB/s here).
+    assert!((up as f64 / 1.5) < 2000.0, "{up} bytes up in 1.5 s");
     let moved = world
         .play(ann)
         .character_position()
@@ -236,6 +242,53 @@ fn a_refused_join_fails() {
         joining.poll(),
         JoinState::Failed(Event::Closed { code: 1006, .. })
     ));
+}
+
+/// Of a part's poses only the newest goes up; everything else keeps its
+/// order.
+#[test]
+fn poses_coalesce() {
+    use rook_engine::session::host::ToServer;
+    let mut dom = rook_dom::Dom::new();
+    let (a, b) = (
+        dom.create_by_name("Part").expect("part"),
+        dom.create_by_name("Part").expect("part"),
+    );
+    let pose = |part, x: f32| ToServer::Pose {
+        part,
+        cframe: rook_types::CFrame {
+            position: glam::Vec3::new(x, 0.0, 0.0),
+            ..rook_types::CFrame::IDENTITY
+        },
+        linear: glam::Vec3::ZERO,
+        angular: glam::Vec3::ZERO,
+    };
+    let click = ToServer::Click {
+        detector: b,
+        event: "MouseClick",
+    };
+    let mut outbox = vec![pose(a, 1.0), pose(b, 1.0), click.clone(), pose(a, 2.0)];
+    coalesce(&mut outbox);
+    assert_eq!(outbox, vec![pose(b, 1.0), click, pose(a, 2.0)]);
+}
+
+/// A server from before full clients welcomes the join as a viewer's
+/// (no `wire`) and streams viewer frames: joining fails with a status
+/// that says to update the server, without reading those frames.
+#[test]
+fn a_server_too_old_for_full_clients_fails_clearly() {
+    let inbound = Inbound::default();
+    let joining = Joining::start(inbound.clone(), |_| {}, Box::new(|_| {}), "Ann");
+    let welcome = json!({"t":"welcome","you":1,"name":"Ann","step":1.0/60.0,"input":true});
+    inbound.borrow_mut().extend([
+        Message::Text(welcome.to_string()),
+        Message::Binary(vec![1, 0, 0, 0]),
+    ]);
+    match joining.poll() {
+        JoinState::Failed(Event::Incompatible(why)) => assert_eq!(why, TOO_OLD),
+        other => panic!("{other:?}"),
+    }
+    assert!(!rejoins(1000));
 }
 
 #[test]

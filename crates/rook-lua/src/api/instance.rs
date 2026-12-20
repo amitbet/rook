@@ -62,12 +62,49 @@ impl UserData for LuaInstance {
 /// An instance's key: what tables of per-instance state are keyed by, since
 /// the instance outlives any one userdata for it (a userdata no script
 /// holds is collected and made again on next use).
+///
+/// A light userdata is a pointer: 64 bits hold the whole id (slot and
+/// version), but on wasm32 only 32 do, so there the key is the arena slot
+/// alone and [`id_in`] finds the instance living in it
+/// ([`rook_dom::Dom::id_at_slot`]). Truncating the id instead dropped its
+/// version, so once a freed slot was reused, scripts' handles to the new
+/// instance read as stale. rook-lua's and rook-engine's tests use the
+/// narrow keys too (`narrow-keys`), so they cover the wasm32 path.
 pub(crate) fn key_of(id: InstanceId) -> LightUserData {
-    LightUserData(id.to_ref().0 as usize as *mut c_void)
+    let key = if NARROW_KEYS {
+        u64::from(rook_dom::slot_of(id))
+    } else {
+        id.to_ref().0
+    };
+    LightUserData(key as usize as *mut c_void)
 }
 
-fn id_of(key: LightUserData) -> InstanceId {
-    InstanceId::from_ref(InstanceRef(key.0 as usize as u64))
+/// Keys hold only the slot ([`key_of`]).
+const NARROW_KEYS: bool = cfg!(any(
+    target_pointer_width = "32",
+    test,
+    feature = "narrow-keys"
+));
+
+/// The instance `key` names.
+fn id_in(dom: &rook_dom::Dom, key: LightUserData) -> InstanceId {
+    let bits = key.0 as usize as u64;
+    if NARROW_KEYS {
+        // A slot no instance lives in (a key kept past its instance's
+        // collection) names a stale id, as a wide key would.
+        dom.id_at_slot(bits as u32)
+            .unwrap_or_else(|| InstanceId::from_ref(InstanceRef(bits)))
+    } else {
+        InstanceId::from_ref(InstanceRef(bits))
+    }
+}
+
+fn id_of(lua: &Lua, key: LightUserData) -> InstanceId {
+    if NARROW_KEYS {
+        id_in(&ctx(lua).world.borrow().dom, key)
+    } else {
+        InstanceId::from_ref(InstanceRef(key.0 as usize as u64))
+    }
 }
 
 /// The userdata for `id`, created on first use.
@@ -122,7 +159,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let index = lua.create_function(|lua, (key, name): (LightUserData, mlua::LuaString)| {
         let name = name.to_str()?;
         profiling::scope!("Instance.__index", &name);
-        Ok(match get_member(lua, id_of(key), &name) {
+        Ok(match get_member(lua, id_of(lua, key), &name) {
             Ok((v, method, fast)) => (v, None, method, fast),
             Err(e) => (LuaValue::Nil, Some(e.0), false, None),
         })
@@ -131,7 +168,9 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         |lua, (key, name, value): (LightUserData, mlua::LuaString, LuaValue)| {
             let name = name.to_str()?;
             profiling::scope!("Instance.__newindex", &name);
-            Ok(set_member(lua, id_of(key), &name, value).err().map(|e| e.0))
+            Ok(set_member(lua, id_of(lua, key), &name, value)
+                .err()
+                .map(|e| e.0))
         },
     )?;
     // Keys that aren't strings (`inst[1]`) go the general way.
@@ -145,11 +184,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         set_member(lua, id, &key, value)?;
         Outcome::ret(lua, ())
     })?;
-    let create = lua.create_function(|lua, key: LightUserData| push_instance(lua, id_of(key)))?;
+    let create =
+        lua.create_function(|lua, key: LightUserData| push_instance(lua, id_of(lua, key)))?;
     let fast_index = {
         let c = ctx(lua);
         lua.create_function(move |lua, (key, member): (LightUserData, u32)| {
-            fast_read(lua, &c, id_of(key), member)
+            fast_read(lua, &c, id_of(lua, key), member)
         })?
     };
     let (get, set): (Function, Function) = lua

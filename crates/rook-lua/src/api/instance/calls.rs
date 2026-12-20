@@ -104,9 +104,10 @@ pub(super) fn fast_method(
     let c = ctx(lua);
     let fast = lua.create_function(
         move |_, (key, arg, flag): (LightUserData, Option<String>, LuaValue)| {
+            let w = c.world.borrow();
             let found = core(
-                &c.world.borrow(),
-                id_of(key),
+                &w,
+                id_in(&w.dom, key),
                 arg.as_deref().unwrap_or_default(),
                 !matches!(flag, LuaValue::Nil | LuaValue::Boolean(false)),
             );
@@ -132,7 +133,7 @@ pub(super) fn kept_children(lua: &Lua, general: Function) -> mlua::Result<Functi
     let c = ctx(lua);
     let fast = lua.create_function(move |lua, (key, kept): (LightUserData, Option<u64>)| {
         let w = c.world.borrow();
-        let id = id_of(key);
+        let id = id_in(&w.dom, key);
         let version = w.dom.children_version(id);
         if version.is_some() && version == kept {
             return Ok((LuaValue::Nil, version));

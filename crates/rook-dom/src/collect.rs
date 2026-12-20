@@ -86,6 +86,7 @@ impl Dom {
     /// hold it).
     fn free(&mut self, id: InstanceId) {
         let inst = self.instances.remove(id).expect("collected instance");
+        note_slot(&mut self.by_slot, id, InstanceId::null());
         debug_assert!(inst.parent.is_none() && inst.children.as_slice().is_empty());
         for (property, value) in inst.properties.iter() {
             self.unlink(id, property, value);
