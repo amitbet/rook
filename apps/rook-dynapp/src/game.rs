@@ -314,6 +314,9 @@ impl Game {
             seq: 0,
             full,
         });
+        // Only a full client simulates loose parts near its character; a
+        // viewer simulates its character at most.
+        self.host.set_takes_parts(self.clients.len() - 1, full);
         self.collect_logs();
         let joined_msg = json!({"t":"joined","name":name}).to_string();
         let others = self.clients.iter().filter(|c| c.conn != conn).map(|c| Out {

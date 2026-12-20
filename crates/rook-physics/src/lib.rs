@@ -393,6 +393,15 @@ impl Physics {
             .is_some_and(|h| !self.bodies[&h].asm.anchored && !self.bodies[&h].remote)
     }
 
+    /// The parts of each unanchored assembly in the world (simulated here
+    /// or by a client), its root first, in no order.
+    pub fn loose_assemblies(&self) -> Vec<Vec<InstanceId>> {
+        (self.bodies.values())
+            .filter(|b| !b.asm.anchored)
+            .map(|b| b.asm.members.iter().map(|m| m.part).collect())
+            .collect()
+    }
+
     /// The body of `part`'s assembly; a static part has none.
     pub(crate) fn body_of(&self, part: InstanceId) -> Option<RigidBodyHandle> {
         match self.parts.get(&part)? {
@@ -516,6 +525,9 @@ impl Physics {
         }
         let handed_over = std::mem::take(&mut self.handed_over);
         if !handed_over.is_empty() {
+            for &root in &handed_over {
+                self.take_up_newest(dom, &props, root);
+            }
             self.rebuild(dom, &props, handed_over);
         }
         self.refresh_terrain(dom);

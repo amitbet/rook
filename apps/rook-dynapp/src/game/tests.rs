@@ -732,7 +732,12 @@ fn a_full_client_walks_every_assembly_it_owns_and_always_its_character() {
                 local p = Instance.new("Part", workspace)
                 p.Name = "Owned" .. i
                 p.Position = Vector3.new(i * 10, 50, 300)
-            end"#,
+            end
+            local far = Instance.new("Part", workspace)
+            far.Name = "Far"
+            far.Anchored = true
+            far.Position = Vector3.new(0, 50, -600)
+            far.Anchored = false"#,
         )
         .expect("script runs");
     let _client = join_full(&mut game, "a", "A");
@@ -757,8 +762,9 @@ fn a_full_client_walks_every_assembly_it_owns_and_always_its_character() {
             })
             .collect();
         let root = rook_lua::character_root(&w.dom, game.clients[0].player).expect("character");
-        let stack = w.dom.find_first_child(ws, "Stack", false).expect("stack");
-        (owned, root, w.dom.children(stack)[0])
+        // Out of the character's reach: the server's.
+        let far = w.dom.find_first_child(ws, "Far", false).expect("far");
+        (owned, root, far)
     };
     let pose = |part, y: f32| ToServer::Pose {
         part,
@@ -1620,4 +1626,74 @@ fn a_deep_tree_crosses_the_wire_on_a_small_stack() {
         .expect("thread")
         .join()
         .expect("no overflow");
+}
+
+// --- Automatic network ownership -------------------------------------------
+
+/// The local character's root on a full client.
+fn own_root(client: &ClientHost) -> Option<Vec3> {
+    let w = client.client().runtime().world();
+    let root = rook_lua::character_root(&w.dom, w.dom.local_player()?)?;
+    Some(w.dom.cframe_property(root, "CFrame")?.position)
+}
+
+/// One 30 Hz tick with several full clients, each walking `walks[i]`.
+fn play_all(game: &mut Game, clients: &mut [(&str, ClientHost)], walks: &[Vec3]) {
+    let out = game.tick(1.0 / 30.0);
+    for (i, (conn, client)) in clients.iter_mut().enumerate() {
+        deliver(client, &out, conn);
+        for _ in 0..2 {
+            steer(client, walks[i]);
+            client.step_by(1.0 / 60.0);
+            let msgs = client.outgoing();
+            if !msgs.is_empty() {
+                game.binary(conn, &wire::encode_to_server(&msgs));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_client_pushes_the_stack_and_another_sees_it_fall() {
+    let mut game = Game::new(None).expect("sample loads");
+    let a = join_full(&mut game, "a", "Pusher");
+    let b = join_full(&mut game, "b", "Watcher");
+    let mut clients = [("a", a), ("b", b)];
+    for _ in 0..30 {
+        play_all(&mut game, &mut clients, &[Vec3::ZERO, Vec3::ZERO]);
+    }
+    let before = blocks(&game);
+    // Walk to the stack's -X side, then through it along +X.
+    for tick in 0..240 {
+        let at = own_root(&clients[0].1).expect("a character");
+        let goal = if tick < 120 {
+            Vec3::new(20.0, at.y, -20.0)
+        } else {
+            Vec3::new(40.0, at.y, -20.0)
+        };
+        let mut d = goal - at;
+        d.y = 0.0;
+        let d = d.normalize_or_zero();
+        play_all(&mut game, &mut clients, &[d, Vec3::ZERO]);
+    }
+    // Then stand still while it settles.
+    for _ in 0..120 {
+        play_all(&mut game, &mut clients, &[Vec3::ZERO, Vec3::ZERO]);
+    }
+    let after = blocks(&game);
+    let moved: Vec<f32> = (before.iter().zip(&after))
+        .map(|(b, a)| (*a - *b).length())
+        .collect();
+    let pushed = moved.iter().filter(|&&d| d > 1.0).count();
+    assert!(pushed >= 3, "{pushed} blocks moved: {moved:?}");
+    for (i, (_, client)) in clients.iter().enumerate() {
+        for (s, c) in after.iter().zip(&client_blocks(client)) {
+            assert!(
+                (*s - *c).length() < 0.25,
+                "client {i}: server block {s}, client block {c}"
+            );
+        }
+    }
+    let errors: Vec<_> = game.logs.iter().filter(|l| l.level == "error").collect();
+    assert!(errors.is_empty(), "{errors:?}");
 }

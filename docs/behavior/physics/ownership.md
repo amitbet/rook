@@ -68,12 +68,34 @@ The API (Studio 0.747, 2026-11-15):
   every question about ownership, so a script sees the reset at once. A
   player that leaves loses what it owned (Inference: nothing is left to
   simulate it).
-- Automatic ownership is the character rule alone: a player's client owns
-  its character's assembly, and the server everything else. Roblox's
-  handing of loose parts to nearby players is still to come (M10 step 3),
-  so `GetNetworkOwner` answers nil for them, which is who simulates them
-  in Rook. A character's ownership turned back to automatic is its
-  player's at once, where Studio waits a moment.
+- Automatic ownership: a player's client owns its character's assembly
+  (a character's ownership turned back to automatic is its player's at
+  once, where Studio waits a moment), and the engine gives each other
+  loose assembly (unanchored, not welded to an anchored part, no script's
+  setting) to the player whose character is nearest, within
+  `rook_lua::AUTO_OWNERSHIP_RADIUS` (60 studs) of one of its parts, before
+  each server physics step (`rook_lua::assign_automatic`). The owner keeps
+  it for at least `AUTO_MIN_HOLD` (0.5 s); after that another character
+  takes it only when `AUTO_SWITCH_MARGIN` (10 studs) nearer, and the server
+  takes it back once its owner's character is beyond
+  `AUTO_RELEASE_RADIUS` (80 studs), so one at the edge of reach, or between
+  two players, doesn't change hands every frame. A player that leaves, or
+  whose character a script gave away, gives its parts up at once.
+  `GetNetworkOwner` answers the player; `GetNetworkOwnershipAuto` stays
+  true; a script's `SetNetworkOwner` takes the assembly out of automatic
+  ownership until `SetNetworkOwnershipAuto`.
+  Approximation: Roblox gives an assembly to the player whose simulation
+  radius holds it (up to 1000 studs, shrinking under load), measured above
+  as 6 studs taken and 400 not; a radius of a character's reach keeps a
+  client from simulating, and sending poses for, a whole map. Models with
+  a Humanoid besides characters (NPCs) stay the server's, as their
+  Humanoids are driven where they're simulated (Roblox hands those over
+  too). A session's host may say a client takes no parts
+  (`ServerHost::set_takes_parts`), for one that can't simulate them.
+- A client taking an assembly over picks it up from the server's newest
+  update, where it was and as fast as it moved, not from the pose it was
+  showing a little behind (`Physics::take_up_newest`); the frames the
+  server sent nothing for it while handing it over don't count.
 - A client simulates only what it owns: its character (unless a script
   gave it away) and the assemblies of the parts the server told it about;
   everything else in its world follows replication, so a force the client
