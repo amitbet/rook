@@ -100,6 +100,8 @@ struct Client {
     input: bool,
     /// The newest input applied.
     seq: u64,
+    /// Poses of assemblies the client simulates the server refused.
+    refused_poses: u64,
     /// A Rook client (`rook_engine`'s `ClientHost`, in a browser) speaking
     /// the binary session protocol (`rook_engine::session::wire`): it gets
     /// Rook's replication stream instead of the view, and simulates its
@@ -163,6 +165,11 @@ pub struct PoseLimits {
     pub character_factor: f32,
     pub character_slack: f32,
     pub character_max_angular: f32,
+    /// How fast a character's speed across past its WalkSpeed limit
+    /// (thrown, or jumped off a moving seat) falls off, in studs/s²: less
+    /// than a Humanoid's air control slows it (143), so an honest coast
+    /// fits.
+    pub coast_decay: f32,
 }
 
 impl Default for PoseLimits {
@@ -177,6 +184,7 @@ impl Default for PoseLimits {
             character_factor: 1.5,
             character_slack: 16.0,
             character_max_angular: 60.0,
+            coast_decay: 50.0,
         }
     }
 }
@@ -401,6 +409,7 @@ impl Game {
             hovered: Vec::new(),
             input: !full && msg["input"].as_bool().unwrap_or(false),
             seq: 0,
+            refused_poses: 0,
             full,
         });
         // Only a full client simulates loose parts near its character; a
@@ -509,9 +518,13 @@ impl Game {
     /// server doesn't believe is dropped, and the client is sent where
     /// the server keeps the assembly, to simulate on from there.
     fn take_pose(&mut self, index: usize, pose: Pose) {
-        let character = {
-            let dom = &self.host.server().runtime().world().dom;
-            rook_lua::character_root(dom, self.clients[index].player)
+        let (character, root) = {
+            let w = self.host.server().runtime().world();
+            let character = rook_lua::character_root(&w.dom, self.clients[index].player)
+                .and_then(|c| rook_physics::assembly::Assembly::of(&w.dom, c))
+                .map(|a| a.root());
+            let root = rook_physics::assembly::Assembly::of(&w.dom, pose.part).map(|a| a.root());
+            (character, root)
         };
         let at = self.clients[index]
             .walks
@@ -527,7 +540,12 @@ impl Game {
                 self.clients[index].walks.remove(i);
             }
             drop(w);
-            self.host.resend_pose(index, pose.part);
+            // One of what's no longer a root (sent as the client sat down
+            // or stood up, before it heard) is just dropped.
+            if root == Some(pose.part) {
+                self.clients[index].refused_poses += 1;
+                self.host.resend_pose(index, pose.part);
+            }
             return;
         };
         // A new walk starts where the server has the assembly now.
@@ -635,16 +653,31 @@ impl Game {
             Posed::Character(Some((walk_speed, jump))) => {
                 let k = limits.character_factor;
                 let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).length();
-                let across = (walk_speed * k + limits.character_slack).max(flat(last.linear));
-                let up = (jump * k + limits.character_slack).max(last.linear.y);
+                let pull = gravity * k;
+                // Its own speeds, or faster ones it had (thrown, or off a
+                // moving seat) as they fall off with the server's time
+                // since: friction across, gravity up. Moves go at most as
+                // fast as they were at the start.
+                let elapsed = (now - last.time).max(0.0) as f32;
+                let walking = walk_speed * k + limits.character_slack;
+                let jumping = jump * k + limits.character_slack;
+                let across = walking.max(flat(last.linear) - limits.coast_decay * elapsed);
+                let up = jumping.max(last.linear.y - gravity / k * elapsed);
                 if flat(v) > across || v.y > up || spin > limits.character_max_angular {
                     return None;
                 }
-                // Falling, it speeds up under gravity from how fast it
-                // last fell: the time that takes, and to drop that far.
-                let pull = gravity * k;
-                let falling = (-last.linear.y).max(0.0) + limits.character_slack;
-                let speeding = ((-v.y - falling).max(0.0) / pull).max(0.0);
+                let (across, up) = (walking.max(flat(last.linear)), jumping.max(last.linear.y));
+                // Gravity speeds its fall from how fast it last went
+                // down (or up), no faster: the time that takes, and to
+                // drop that far. From where the server had it, by the
+                // slack more.
+                let fresh_slack = if slack > 0.0 {
+                    limits.character_slack
+                } else {
+                    0.0
+                };
+                let speeding = (last.linear.y - v.y - fresh_slack).max(0.0) / pull;
+                let falling = (-last.linear.y).max(0.0) + fresh_slack;
                 let d = to - last.at;
                 let drop = (-d.y - slack).max(0.0);
                 let dropping = if drop == 0.0 {

@@ -351,8 +351,12 @@ impl ClientHost {
     /// server's ids: its root part's CFrame and its velocities.
     pub(super) fn owned_poses(&self) -> Vec<ToServer> {
         let w = self.client.runtime().world();
-        let character = (w.dom.local_player()).and_then(|p| rook_lua::character_root(&w.dom, p));
-        // The character first, then the rest in a stable order.
+        // Each assembly by its root, as the server takes it (a seated
+        // character's may be its vehicle's seat): the character's first,
+        // then the rest in a stable order.
+        let character = (w.dom.local_player())
+            .and_then(|p| rook_lua::character_root(&w.dom, p))
+            .and_then(|root| w.physics.root_of(root));
         let mut roots: Vec<InstanceId> = (w.owned_here.parts.iter())
             .filter_map(|&p| w.physics.root_of(p))
             .filter(|&root| Some(root) != character)

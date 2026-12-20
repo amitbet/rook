@@ -2130,3 +2130,148 @@ fn an_extended_assembly_is_judged_by_its_nearest_member() {
     );
     assert_eq!(given_to(&game, long), Some(player));
 }
+
+fn server_velocity(game: &Game, part: InstanceId) -> Vec3 {
+    let w = game.host.server().runtime().world();
+    (w.dom.vector3_property(part, "AssemblyLinearVelocity")).expect("velocity")
+}
+
+/// A claimed fall speed must be one gravity could reach from the last in
+/// the time spent: bunched poses each a little faster don't add up to a
+/// fall no time paid for.
+#[test]
+fn a_fall_speed_costs_the_time_gravity_takes() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let here = server_position(&game, root);
+    game.binary(
+        "a",
+        &wire::encode_to_server(&[pose_of(root, here, Vec3::ZERO)]),
+    );
+    game.tick(STEP);
+    let falls: Vec<ToServer> = (1..=30)
+        .map(|i| pose_of(root, here, -Vec3::Y * (16.0 * i as f32)))
+        .collect();
+    game.binary("a", &wire::encode_to_server(&falls));
+    game.tick(STEP);
+    // At most the 0.5 s spare and a step, at 1.5 × gravity.
+    let fall = server_velocity(&game, root);
+    assert!(fall.y >= -0.52 * 196.2 * 1.5, "{fall}");
+}
+
+/// Seated, a character moves with its seat; standing again, it may keep
+/// that speed only briefly, as it falls off.
+#[test]
+fn a_seats_speed_falls_off_after_standing() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let (root, _) = character_parts(&game);
+    let sit = |game: &mut Game, sit: bool| {
+        game.host
+            .server()
+            .run_extra_script(&format!(
+                "game.Players:GetPlayers()[1].Character.Humanoid.Sit = {sit}"
+            ))
+            .expect("script runs");
+    };
+    let fast = Vec3::X * 120.0;
+    let mut at = server_position(&game, root);
+    let mut take = |game: &mut Game, v: Vec3| {
+        at += v * STEP as f32;
+        game.binary("a", &wire::encode_to_server(&[pose_of(root, at, v)]));
+        game.tick(STEP);
+        server_position(game, root).distance(at) < 0.01
+    };
+    sit(&mut game, true);
+    for _ in 0..10 {
+        assert!(take(&mut game, fast), "seated, it goes as its seat does");
+    }
+    sit(&mut game, false);
+    assert!(
+        take(&mut game, Vec3::X * 115.0),
+        "just off its seat, it coasts, slowing"
+    );
+    for _ in 0..60 {
+        game.tick(STEP);
+    }
+    assert!(
+        !take(&mut game, Vec3::X * 100.0),
+        "a second later, it can't"
+    );
+    assert!(take(&mut game, Vec3::X * 16.0), "it walks on");
+}
+
+/// A character seated in a vehicle is posed by the vehicle's root (a
+/// VehicleSeat that roots the assembly), as the server takes it; sitting
+/// down and standing up refuse nothing.
+#[test]
+fn a_client_drives_a_vehicle_by_its_root() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..10 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local c = game.Players:GetPlayers()[1].Character
+            local seat = Instance.new("VehicleSeat")
+            seat.Name = "Car"
+            seat.RootPriority = 127
+            seat.CFrame = c.HumanoidRootPart.CFrame * CFrame.new(0, -2, 0)
+            seat.Parent = workspace
+            local w = Instance.new("WeldConstraint")
+            w.Name = "Ride"
+            w.Part0 = seat
+            w.Part1 = c.HumanoidRootPart
+            w.Parent = seat
+            c.Humanoid.Sit = true"#,
+        )
+        .expect("script runs");
+    let car = {
+        let w = game.host.server().runtime().world();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        w.dom.find_first_child(ws, "Car", false).expect("car")
+    };
+    let start = server_position(&game, car);
+    // Its client drives it: a script setting the seat's speed.
+    let drive = |client: &ClientHost, v: Vec3| {
+        let mut w = client.client().runtime().world_mut();
+        let ws = w.dom.find_service("Workspace").expect("workspace");
+        if let Some(seat) = w.dom.find_first_child(ws, "Car", false) {
+            let _ =
+                rook_physics::assembly::set_velocity(&mut w.dom, seat, "AssemblyLinearVelocity", v);
+        }
+    };
+    for _ in 0..90 {
+        drive(&client, Vec3::X * 20.0);
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    assert_eq!(game.clients[0].refused_poses, 0);
+    let driven = server_position(&game, car);
+    assert!(driven.x - start.x > 20.0, "{start} {driven}");
+    let (mine, server) = roots(&game, 0, &client).expect("roots");
+    assert!(mine.distance(server) < 3.0, "{mine} {server}");
+    // Off it, it walks on.
+    game.host
+        .server()
+        .run_extra_script(
+            r#"local c = game.Players:GetPlayers()[1].Character
+            workspace.Car.Ride:Destroy()
+            c.Humanoid.Sit = false"#,
+        )
+        .expect("script runs");
+    for _ in 0..60 {
+        play(&mut game, "a", &mut client, Vec3::Z);
+    }
+    assert_eq!(game.clients[0].refused_poses, 0);
+    let (mine, server) = roots(&game, 0, &client).expect("roots");
+    assert!(mine.distance(server) < 3.0, "{mine} {server}");
+}
