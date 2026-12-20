@@ -380,6 +380,7 @@ fn an_unreadable_message_fails_the_session() {
 #[test]
 fn a_close_does_not_wait_for_pending_reads() {
     let mut queue = Queue::default();
+    queue.joined();
     queue.deliver(Message::Text("a".into()));
     let stalled = queue.hold(100).expect("room");
     queue.deliver(Message::Text("b".into()));
@@ -529,4 +530,50 @@ fn the_steady_cap_applies_once_joined() {
     queue.deliver(Message::Binary(vec![0; MAX_QUEUED_BYTES]));
     assert_eq!(queue.joined(), Arrived::Kept, "at the cap still fits");
     assert_eq!(queue.deliver(Message::Binary(vec![0])), Arrived::Failed);
+}
+
+/// A close before the session joined frees what was queued (most of a
+/// large `Joined`, say) at once: only the close is kept, and joining
+/// fails on it, letting go of the pieces it joined so far.
+#[test]
+fn a_close_before_joining_frees_the_queue() {
+    let inbound = Inbound::default();
+    let joining = Joining::start(inbound.clone(), |_| {}, Box::new(|_| {}), "Ann");
+    let welcome = json!({"t": "welcome", "you": 1, "wire": wire::VERSION});
+    inbound
+        .borrow_mut()
+        .deliver(Message::Text(welcome.to_string()));
+    let piece = |last: u8| {
+        let mut piece = vec![wire::VERSION, 4, last];
+        piece.resize(wire::MAX_PIECE, 0);
+        Message::Binary(piece)
+    };
+    for _ in 0..30 {
+        inbound.borrow_mut().deliver(piece(0));
+    }
+    // Joining reads some pieces, then the socket closes with more queued.
+    let JoinState::Waiting(joining) = joining.poll() else {
+        panic!("joining waits for the last piece");
+    };
+    for _ in 0..30 {
+        inbound.borrow_mut().deliver(piece(0));
+    }
+    assert!(inbound.borrow().bytes() > 25 << 20);
+    inbound.borrow_mut().deliver(closed(1006, "gone"));
+    assert_eq!((inbound.borrow().len(), inbound.borrow().bytes()), (1, 4));
+    assert!(matches!(
+        joining.poll(),
+        JoinState::Failed(Event::Closed { code: 1006, .. })
+    ));
+    assert!(inbound.borrow().is_empty());
+
+    // Once joined, what came before a close is still read first.
+    let mut queue = Queue::default();
+    queue.joined();
+    queue.deliver(Message::Text("a".into()));
+    queue.deliver(closed(1000, ""));
+    assert_eq!(
+        drain(&mut queue),
+        [Message::Text("a".into()), closed(1000, "")]
+    );
 }

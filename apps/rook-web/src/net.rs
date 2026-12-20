@@ -115,6 +115,8 @@ pub struct Queue {
     /// Bytes in `slots`, those being read as their size when they came.
     bytes: usize,
     max_bytes: usize,
+    /// [`joined`](Self::joined) was called.
+    joined: bool,
     closed: bool,
 }
 
@@ -132,6 +134,7 @@ impl Default for Queue {
             first: 0,
             bytes: 0,
             max_bytes: MAX_JOINING_BYTES,
+            joined: false,
             closed: false,
         }
     }
@@ -174,6 +177,7 @@ impl Queue {
     /// allowance): over it, the session fails as a full queue does.
     pub fn joined(&mut self) -> Arrived {
         self.max_bytes = MAX_QUEUED_BYTES;
+        self.joined = true;
         if self.closed || (self.bytes <= self.max_bytes && self.slots.len() <= MAX_QUEUED_MESSAGES)
         {
             return Arrived::Kept;
@@ -208,6 +212,14 @@ impl Queue {
             return Arrived::Kept;
         }
         if let Message::Closed { .. } = message {
+            if !self.joined {
+                // Closed before joining: nothing queued can be used (the
+                // world never arrived whole), and it may be most of a
+                // large `Joined`; only the close is kept.
+                self.first += self.slots.len() as u64;
+                self.slots.clear();
+                self.bytes = 0;
+            }
             // The session is over: reads still pending (and what came
             // after them) would be joined again anyway.
             if let Some(at) = self
