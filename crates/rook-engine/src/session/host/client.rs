@@ -381,11 +381,13 @@ impl ClientHost {
     pub fn outgoing(&mut self) -> Vec<ToServer> {
         let mut out = std::mem::take(&mut self.hover_out);
         let poses = self.owned_poses();
-        self.last_poses.retain(|root, _| {
-            poses
-                .iter()
-                .any(|p| matches!(p, ToServer::Pose { part, .. } if part == root))
-        });
+        let posed: rustc_hash::FxHashSet<InstanceId> = (poses.iter())
+            .filter_map(|p| match p {
+                ToServer::Pose { part, .. } => Some(*part),
+                _ => None,
+            })
+            .collect();
+        self.last_poses.retain(|root, _| posed.contains(root));
         for pose in poses {
             let ToServer::Pose { part, .. } = pose else {
                 continue;

@@ -160,9 +160,21 @@ fn a_viewer_walking_into_the_stack_knocks_it_over() {
         game.tick(1.0 / 60.0);
     }
     let before = blocks(&game);
-    // Walk along the stack's bottom row at 16 studs/s: poses at 30 Hz,
-    // ticks at 30 Hz, as Rook Play and the agent send them. The character
-    // faces +X (its look vector, -Z of its rotation, turned to +X).
+    // Walk from where it stands to the stack's -X side, then along its
+    // bottom row, at 16 studs/s: poses at 30 Hz, ticks at 30 Hz, as Rook
+    // Play and the agent send them (the server takes no faster walk). The
+    // character faces +X (its look vector, -Z of its rotation, turned to
+    // +X).
+    let mut at = root_of(&game);
+    let start = Vec3::new(18.0, 3.0, -20.0);
+    while at.distance(start) > 0.1 {
+        let step = (start - at).clamp_length_max(16.0 / 30.0);
+        at += step;
+        let v = step * 30.0;
+        let msg = json!({"t":"pose","cf":[at.x,at.y,at.z, 0,0,1, 0,1,0, -1,0,0],"lv":[v.x,v.y,v.z],"av":[0,0,0]});
+        game.message("a", &msg.to_string());
+        game.tick(1.0 / 30.0);
+    }
     let mut x = 18.0_f32;
     while x < 34.0 {
         x += 16.0 / 30.0;
@@ -1696,4 +1708,175 @@ fn a_full_client_pushes_the_stack_and_another_sees_it_fall() {
     }
     let errors: Vec<_> = game.logs.iter().filter(|l| l.level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+// --- Plausible poses ---------------------------------------------------------
+
+fn stack_parts(game: &Game) -> Vec<InstanceId> {
+    let w = game.host.server().runtime().world();
+    let ws = w.dom.find_service("Workspace").expect("workspace");
+    let stack = w.dom.find_first_child(ws, "Stack", false).expect("stack");
+    w.dom.children(stack).to_vec()
+}
+
+fn given_to(game: &Game, part: InstanceId) -> Option<InstanceId> {
+    let mut w = game.host.server().runtime().world_mut();
+    rook_lua::automatic_owner(&mut w, part)
+}
+
+fn pose_of(part: InstanceId, at: Vec3, linear: Vec3) -> ToServer {
+    ToServer::Pose {
+        part,
+        cframe: CFrame::from_position(at),
+        linear,
+        angular: Vec3::ZERO,
+    }
+}
+
+fn server_position(game: &Game, part: InstanceId) -> Vec3 {
+    let w = game.host.server().runtime().world();
+    w.dom
+        .cframe_property(part, "CFrame")
+        .expect("cframe")
+        .position
+}
+
+#[test]
+fn implausible_moves_of_a_given_part_take_it_back() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..30 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let player = game.clients[0].player;
+    let parts = stack_parts(&game);
+    assert!(
+        parts.iter().all(|&p| given_to(&game, p) == Some(player)),
+        "the stack is near A"
+    );
+    let send = |game: &mut Game, m: ToServer| {
+        assert!(game.binary("a", &wire::encode_to_server(&[m])).is_empty());
+    };
+    // A teleport, a flight away from the owner within its speed, a spin
+    // and a speed past the limits: each is dropped and the part goes back.
+    let at = server_position(&game, parts[0]);
+    send(
+        &mut game,
+        pose_of(parts[0], at + Vec3::new(300.0, 0.0, 0.0), Vec3::ZERO),
+    );
+    let owner = game.character_position(0).expect("character");
+    let away = (at - owner).normalize() * 110.0 + owner;
+    send(&mut game, pose_of(parts[1], away, Vec3::ZERO));
+    let (two, three) = (
+        server_position(&game, parts[2]),
+        server_position(&game, parts[3]),
+    );
+    send(
+        &mut game,
+        pose_of(parts[2], two, Vec3::new(0.0, 0.0, 5000.0)),
+    );
+    send(
+        &mut game,
+        ToServer::Pose {
+            part: parts[3],
+            cframe: CFrame::from_position(three),
+            linear: Vec3::ZERO,
+            angular: Vec3::new(0.0, 500.0, 0.0),
+        },
+    );
+    // A plausible nudge stays.
+    let nudged = server_position(&game, parts[4]) + Vec3::new(0.0, 0.0, 0.2);
+    send(
+        &mut game,
+        pose_of(parts[4], nudged, Vec3::new(0.0, 0.0, 6.0)),
+    );
+    for &p in &parts[..4] {
+        assert_eq!(given_to(&game, p), None, "taken back");
+    }
+    assert_eq!(given_to(&game, parts[4]), Some(player));
+    game.tick(STEP);
+    assert!(server_position(&game, parts[0]).distance(at) < 1.0);
+    assert!((server_position(&game, parts[4]) - nudged).length() < 0.1);
+    // The server keeps them a while, then they're the client's again.
+    for _ in 0..60 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    assert_eq!(given_to(&game, parts[0]), None);
+    for _ in 0..90 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    assert_eq!(given_to(&game, parts[0]), Some(player));
+}
+
+#[test]
+fn a_characters_poses_move_it_only_as_its_humanoid_could() {
+    let mut game = Game::new(None).expect("sample loads");
+    let mut client = join_full(&mut game, "a", "A");
+    for _ in 0..30 {
+        play(&mut game, "a", &mut client, Vec3::ZERO);
+    }
+    let root = {
+        let dom = &game.host.server().runtime().world().dom;
+        rook_lua::character_root(dom, game.clients[0].player).expect("character")
+    };
+    let take = |game: &mut Game, at: Vec3, v: Vec3| {
+        game.binary("a", &wire::encode_to_server(&[pose_of(root, at, v)]));
+        game.tick(STEP);
+        server_position(game, root).distance(at) < 0.01
+    };
+    let here = server_position(&game, root);
+    assert!(
+        !take(&mut game, here + Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO),
+        "teleport"
+    );
+    assert!(
+        !take(
+            &mut game,
+            here + Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(200.0, 0.0, 0.0)
+        ),
+        "too fast for its WalkSpeed"
+    );
+    assert!(
+        !take(
+            &mut game,
+            here + Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(0.0, 300.0, 0.0)
+        ),
+        "too high a jump"
+    );
+    // Bunched-up steps of a walk pass until they outrun the time.
+    let mut at = here;
+    let mut taken = 0;
+    for _ in 0..20 {
+        at += Vec3::new(4.0, 0.0, 0.0);
+        let m = pose_of(root, at, Vec3::new(16.0, 0.0, 0.0));
+        game.binary("a", &wire::encode_to_server(&[m]));
+        if game.clients[0]
+            .walks
+            .iter()
+            .any(|w| w.pending.is_some_and(|p| p.cframe.position == at))
+        {
+            taken += 1;
+        }
+    }
+    assert!(
+        (1..20).contains(&taken),
+        "{taken} of 20 bunched steps taken"
+    );
+    game.tick(STEP);
+    // A script's faster WalkSpeed lets it go faster.
+    for _ in 0..30 {
+        game.tick(STEP);
+    }
+    game.host
+        .server()
+        .run_extra_script("game.Players:GetPlayers()[1].Character.Humanoid.WalkSpeed = 100")
+        .expect("script runs");
+    let here = server_position(&game, root);
+    assert!(take(
+        &mut game,
+        here + Vec3::new(100.0 / 60.0, 0.0, 0.0),
+        Vec3::new(100.0, 0.0, 0.0)
+    ));
 }

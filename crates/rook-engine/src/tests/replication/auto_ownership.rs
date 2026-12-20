@@ -166,3 +166,90 @@ fn a_block_changing_hands_keeps_its_speed() {
         );
     }
 }
+
+/// An NPC welded to a loose block: every member counts, so the block (and
+/// the NPC with it) stays the server's.
+#[test]
+fn an_assembly_with_an_npc_welded_on_stays_the_servers() {
+    let setup = format!(
+        r#"{SETUP}
+        local npc = Instance.new("Model")
+        npc.Name = "Npc"
+        local torso = Instance.new("Part")
+        torso.Name = "Torso"
+        torso.Size = Vector3.new(2, 2, 1)
+        torso.Position = Vector3.new(0, 5, -12)
+        torso.Parent = npc
+        Instance.new("Humanoid").Parent = npc
+        npc.Parent = workspace
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0 = workspace.Block
+        weld.Part1 = torso
+        weld.Parent = workspace.Block
+        "#
+    );
+    let s = session_with(&setup, &["A"], 1.0, &Options::default());
+    assert_eq!(owner(&s), "nil");
+}
+
+/// A part parented under a part the player was given, but not joined to
+/// it, is its own assembly: far away, the server goes on simulating it.
+#[test]
+fn a_part_under_a_given_part_without_a_joint_is_its_own() {
+    let setup = format!(
+        r#"{SETUP}
+        local far = Instance.new("Part")
+        far.Name = "Far"
+        far.Size = Vector3.new(2, 2, 2)
+        far.Anchored = true
+        far.Position = Vector3.new(0, 300, -300)
+        far.Parent = workspace.Block
+        "#
+    );
+    let mut s = session_with(&setup, &["A"], 1.0, &Options::default());
+    assert_eq!(owner(&s), "A");
+    s.server()
+        .run_extra_script("workspace.Block.Far.Anchored = false")
+        .unwrap();
+    let far = |s: &Session| {
+        let w = s.server().runtime().world();
+        let block = block(s.server());
+        let far = w.dom.find_first_child(block, "Far", false).unwrap();
+        w.dom.cframe_property(far, "CFrame").unwrap().position.y
+    };
+    let before = far(&s);
+    s.run_for(1.0);
+    assert!(before - far(&s) > 20.0, "the server lets it fall");
+}
+
+/// A player is given at most `AUTO_MAX_ASSEMBLIES`, the nearest; the rest
+/// stay the server's.
+#[test]
+fn a_player_is_given_only_so_many_assemblies() {
+    let setup = format!(
+        r#"{SETUP}
+        for i = 1, 250 do
+            local p = Instance.new("Part")
+            p.Name = "Pile"
+            p.Size = Vector3.new(1, 1, 1)
+            p.Position = Vector3.new((i % 16) * 1.5 - 12, 1 + math.floor(i / 16) * 1.5, 8)
+            p.Parent = workspace
+        end
+        "#
+    );
+    let s = session_with(&setup, &["A"], 1.0, &Options::default());
+    s.server()
+        .run_extra_script(
+            r#"local mine = 0
+            for _, p in workspace:GetChildren() do
+                if (p.Name == "Pile" or p.Name == "Block") and p:GetNetworkOwner() then
+                    mine += 1
+                end
+            end
+            print("mine", mine)"#,
+        )
+        .unwrap();
+    let lines = lines(s.server());
+    let max = rook_lua::AUTO_MAX_ASSEMBLIES;
+    assert!(lines.contains(&format!("mine {max}")), "{lines:?}");
+}

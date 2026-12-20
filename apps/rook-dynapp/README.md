@@ -96,7 +96,15 @@ enum item in a remote value must exist):
   delay), and must trigger within a second; a trigger must be released
   before the next;
 - a pose must be of an assembly the client owns, finite, within reach, of
-  sane speeds, and a rotation (orthonormal, not mirrored).
+  sane speeds, and a rotation (orthonormal, not mirrored). It may move
+  the part only as far as its speed goes in the server time since the
+  last pose taken (plus `PoseLimits::latency`'s worth for bunched-up
+  poses). A character may move only as its Humanoid could (`WalkSpeed`
+  and jump, times 1.5 plus 16 studs/s; falling as gravity allows; seated,
+  as a loose part); a loose part the engine gave the client at most 500
+  studs/s and 60 rad/s, and within 100 studs of its character. A pose past
+  these is dropped, and a given part taken back for the server for 3 s
+  (`Game::pose_limits` holds the numbers).
 
 The client owns its character as a Rook client does (the server takes its
 poses through network ownership, walking each assembly the client moves to
