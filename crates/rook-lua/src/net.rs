@@ -33,8 +33,16 @@ pub enum NetValue {
 }
 
 impl NetValue {
-    /// Translate instance ids into the receiving DataModel.
+    /// Translate instance ids into the receiving DataModel. A reference
+    /// held as a datatype (`Data(Value::Ref)`, which arrives as the
+    /// instance) becomes an `Instance` first, so it's translated too.
     pub fn map_instances(&mut self, f: &dyn Fn(InstanceId) -> Option<InstanceId>) {
+        if let NetValue::Data(Value::Ref(r)) = self {
+            *self = match r {
+                Some(r) => NetValue::Instance(InstanceId::from_ref(*r)),
+                None => NetValue::Nil,
+            };
+        }
         match self {
             NetValue::Instance(id) => {
                 *self = match f(*id) {
@@ -52,6 +60,36 @@ impl NetValue {
             _ => {}
         }
     }
+}
+
+/// Whether a peer may send `v` as a datatype argument: the kinds scripts
+/// have datatypes for (what `to_net` makes of them). Others, such as
+/// references, raw enums or attribute maps, a script can't send, so a
+/// client in another process that sends them is refused them.
+pub fn is_net_datatype(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Vector2(_)
+            | Value::CFrame(_)
+            | Value::Color3(_)
+            | Value::BrickColor(_)
+            | Value::UDim(_)
+            | Value::UDim2(_)
+            | Value::NumberRange(_)
+            | Value::Font(_)
+            | Value::Content(_)
+            | Value::NumberSequence(_)
+            | Value::ColorSequence(_)
+            | Value::Ray(_)
+            | Value::Rect(_)
+            | Value::Region3(_)
+            | Value::Region3int16(_)
+            | Value::Vector3int16(_)
+            | Value::Vector2int16(_)
+            | Value::Faces(_)
+            | Value::Axes(_)
+            | Value::PhysicalProperties(_)
+    )
 }
 
 pub(crate) fn to_net(v: &LuaValue, depth: u32) -> NetValue {

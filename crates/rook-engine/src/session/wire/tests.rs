@@ -156,6 +156,12 @@ fn every_value() -> Vec<Value> {
     ]
 }
 
+/// An item of enum `e` (by index), the `i`th it has (wrapping).
+fn valid_enum_item(e: u16, i: usize) -> NetValue {
+    let info = rook_reflection::database().enum_info(EnumId(e));
+    NetValue::EnumItem(EnumId(e), info.items[i % info.items.len()].1)
+}
+
 fn every_net_value() -> Vec<NetValue> {
     let mut v = vec![
         NetValue::Nil,
@@ -172,7 +178,7 @@ fn every_net_value() -> Vec<NetValue> {
         NetValue::Buffer(vec![0, 1, 2]),
         NetValue::Vector3([1.0, 2.0, 3.0]),
         NetValue::Instance(InstanceId::from_ref(InstanceRef(1 << 32 | 5))),
-        NetValue::EnumItem(EnumId(3), 1),
+        valid_enum_item(3, 1),
     ];
     v.extend(every_value().into_iter().map(NetValue::Data));
     let table = NetValue::Table(vec![
@@ -524,8 +530,7 @@ fn axis_aligned_rotations_take_one_byte() {
                 buf: &w,
                 pos: 0,
                 net_depth: 0,
-                node_depth: 0,
-                dense_chunks: 0,
+                budget: usize::MAX,
             };
             assert_eq!(r.cframe().expect("decodes"), cf);
         }
@@ -561,8 +566,7 @@ fn terrain_keeps_how_chunks_are_stored() {
         buf: &w,
         pos: 0,
         net_depth: 0,
-        node_depth: 0,
-        dense_chunks: 0,
+        budget: usize::MAX,
     };
     let back = r.grid().expect("decodes");
     assert_eq!(back, grid);
@@ -586,7 +590,7 @@ fn random_net_values_round_trip() {
                 position: Vec3::new(rng.f32(), rng.f32(), rng.f32()),
                 rotation: Mat3::from_rotation_z(rng.f32() % 7.0),
             })),
-            8 => NetValue::EnumItem(EnumId(rng.below(10) as u16), rng.below(100) as u32),
+            8 => valid_enum_item(rng.below(10) as u16, rng.below(100) as usize),
             _ => NetValue::Table(
                 (0..rng.below(5))
                     .map(|_| (random(rng, depth + 1), random(rng, depth + 1)))
@@ -704,7 +708,9 @@ fn hostile_counts_and_nesting_are_refused() {
         decode_to_client(&f).err(),
         Some(WireError::Invalid("terrain run"))
     );
-    let chunks = MAX_DENSE_CHUNKS + 1;
+    // Many dense chunks decode, as they encode (terrain is the client's
+    // to hold, whatever its size).
+    let chunks = 2000u32;
     let mut f = vec![VERSION, KIND_TO_CLIENT, 1, 1];
     f.extend_from_slice(&0f64.to_le_bytes());
     f.extend_from_slice(&[1, update::VOXELS, 1, 1, 0, 0, 0, 0, 0, 0]);
@@ -713,12 +719,16 @@ fn hostile_counts_and_nesting_are_refused() {
         put_ivec3(&mut f, IVec3::new(i as i32, 0, 0));
         f.push(1);
         put_var(&mut f, CHUNK_LEN as u64);
-        f.extend_from_slice(&[0, 0, 0]);
+        f.extend_from_slice(&[2, 255, 0]);
     }
-    assert_eq!(
-        decode_to_client(&f).err(),
-        Some(WireError::Invalid("terrain chunk count"))
-    );
+    assert!(decode_to_client(&f).is_ok());
+
+    // An enum item its enum doesn't have.
+    let material = db.enum_by_name("Material").expect("Material").id;
+    let mut f = vec![VERSION, KIND_TO_SERVER, 1, 0, 0, 0, 1, net::ENUM_ITEM];
+    put_var(&mut f, u64::from(material.0));
+    put_var(&mut f, 123_456);
+    assert_eq!(decode_to_server(&f), Err(WireError::Invalid("enum item")));
 }
 
 #[test]
@@ -750,4 +760,97 @@ fn mismatched_peers_fail_clearly() {
 fn fingerprint_is_stable_within_a_build() {
     assert_eq!(database_fingerprint(), database_fingerprint());
     assert_ne!(database_fingerprint(), Fnv::default().0);
+}
+
+#[test]
+fn nested_counts_claiming_the_same_bytes_run_out_of_budget() {
+    // Each table says it holds as many entries as the bytes left allow,
+    // but holds one: what they'd reserve together is many times the frame.
+    let depth = MAX_NET_DEPTH - 1;
+    let size = 256 << 10;
+    let mut f = vec![VERSION, KIND_TO_SERVER, 1, 0, 0, 0, 1];
+    for level in 0..depth {
+        f.push(net::TABLE);
+        let left = size - f.len() - 16 - 3 * (depth - level) as usize;
+        put_var(&mut f, (left / 2) as u64);
+        f.push(net::NIL);
+    }
+    f.push(net::NIL);
+    f.resize(size, net::NIL);
+    assert_eq!(
+        decode_to_server(&f),
+        Err(WireError::Invalid(
+            "frame contents (more than its size allows)"
+        ))
+    );
+}
+
+#[test]
+fn what_encodes_decodes_however_large() {
+    // Thousands of attributes, and a tree thousands of levels deep.
+    let mut attributes = Vec::new();
+    for i in 0..5000 {
+        attributes.push((format!("a{i}"), Value::Float64(f64::from(i))));
+    }
+    let leaf = |depth: usize| Node {
+        id: InstanceId::from_ref(InstanceRef(1 << 32 | depth as u64)),
+        class: NodeClass::Unknown("Folder".into()),
+        name: format!("n{depth}"),
+        properties: Vec::new(),
+        attributes: Attributes::default(),
+        tags: Vec::new(),
+        children: Vec::new(),
+    };
+    let mut tree = leaf(0);
+    tree.attributes = Attributes::from_vec(attributes);
+    for depth in 1..5000 {
+        let mut parent = leaf(depth);
+        parent.children.push(tree);
+        tree = parent;
+    }
+    let mut joined = sample_joined();
+    joined.snapshot.services.push(("Deep".into(), tree));
+    let bytes = encode_joined(&joined);
+    let back = decode_joined(&bytes).expect("decodes");
+    assert_eq!(back.snapshot, joined.snapshot);
+    // Dropped without recursing as deep (the test thread's stack is small).
+    let mut node = back.snapshot.services.into_iter().last().expect("deep").1;
+    while let Some(child) = node.children.pop() {
+        node = child;
+    }
+    let mut node = joined.snapshot.services.pop().expect("deep").1;
+    while let Some(child) = node.children.pop() {
+        node = child;
+    }
+}
+
+#[test]
+fn large_frames_split_and_join() {
+    let big: Vec<u8> = (0..(MAX_PIECE * 2 + 17)).map(|i| i as u8).collect();
+    let pieces = split(big.clone());
+    assert_eq!(pieces.len(), 3);
+    assert!(pieces.iter().all(|p| p.len() <= MAX_PIECE));
+    let mut joiner = Reassembler::new(4 << 20);
+    let mut out = Vec::new();
+    for p in &pieces {
+        if let Some(frame) = joiner.push(p).expect("joins") {
+            out.push(frame.into_owned());
+        }
+    }
+    assert_eq!(out, [big]);
+    // A small frame is itself.
+    let small = encode_to_client(&[]);
+    assert_eq!(split(small.clone()), std::slice::from_ref(&small));
+    assert_eq!(
+        joiner.push(&small).expect("whole").as_deref(),
+        Some(&small[..])
+    );
+    // Over the limit, or a frame cutting into a piece's frame, fails.
+    let mut joiner = Reassembler::new(MAX_PIECE);
+    assert!(joiner.push(&pieces[0]).expect("first").is_none());
+    assert!(joiner.push(&pieces[1]).is_err());
+    let mut joiner = Reassembler::new(4 << 20);
+    assert!(joiner.push(&pieces[0]).expect("first").is_none());
+    assert!(joiner.push(&small).is_err());
+    assert!(joiner.push(&small).is_ok(), "starts over");
 }

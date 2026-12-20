@@ -24,11 +24,13 @@ pub use api::methods::characters::{
     root_part,
 };
 pub use api::methods::content::assets::AssetModel;
-pub use api::methods::prompts::{Action as PromptAction, ActionKind as PromptActionKind};
+pub use api::methods::prompts::{
+    Action as PromptAction, ActionKind as PromptActionKind, position as prompt_position,
+};
 pub use api::methods::tools::{Activation as ToolActivation, ToolMove};
 pub use api::methods::web::requests::{WebAnswer, WebRequest};
 pub use calls::input::input_object;
-pub use net::{NetValue, RemoteKind, RemoteMessage};
+pub use net::{NetValue, RemoteKind, RemoteMessage, is_net_datatype};
 pub use runtime::world::{
     Compiled, EffectCall, Listener, LogEntry, MessageType, SignalBehavior, SoundControl,
 };

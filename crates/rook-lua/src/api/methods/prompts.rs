@@ -244,6 +244,13 @@ pub(crate) fn key(lua: &Lua, key: u32, down: bool) -> bool {
     true
 }
 
+/// Where a ProximityPrompt is, as its distance is measured from a
+/// character: its parent part's position, its Attachment's world position
+/// or its Model's `PrimaryPart`'s.
+pub fn position(dom: &rook_dom::Dom, prompt: InstanceId) -> Option<glam::Vec3> {
+    choose::placement(dom, prompt).map(|(at, _)| at)
+}
+
 /// What fired here since the last call, for the server.
 pub(crate) fn take_actions(lua: &Lua) -> Vec<Action> {
     with_world(lua, |w| std::mem::take(&mut w.prompts.actions))

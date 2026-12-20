@@ -36,6 +36,28 @@ impl Attributes {
         self.0.len() != before
     }
 
+    /// Attributes in this order; a later one of a name already given
+    /// replaces it, as [`Attributes::insert`] would, without its cost of a
+    /// scan per attribute.
+    pub fn from_vec(entries: Vec<(String, Value)>) -> Self {
+        let mut at: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+        let mut out: Vec<(String, Value)> = Vec::with_capacity(entries.len());
+        for (name, value) in entries {
+            match at.get(&name) {
+                Some(&i) => out[i].1 = value,
+                None => {
+                    at.insert(name.clone(), out.len());
+                    out.push((name, value));
+                }
+            }
+        }
+        Self(out)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v))
     }

@@ -57,7 +57,12 @@ encoding):
    gets at most one binary frame (`wire::decode_to_client`): that tick's
    `ToClient` messages in order, ownership, effects, Tool activations and
    remote calls first, then the replicated `Updates`. Deliver each to
-   `ClientHost::deliver`.
+   `ClientHost::deliver` (which holds a remote call naming an instance it
+   doesn't have yet until the `Updates` that bring it).
+   A frame over `wire::MAX_PIECE` (900 KiB; the agent sends WebSocket
+   messages up to 1 MiB), such as the `Joined` of a large place, comes as
+   several binary messages: pass every binary message to a
+   `wire::Reassembler`, which hands back each whole frame.
 4. The client sends **binary frames** of `ToServer` messages
    (`wire::encode_to_server(&client_host.outgoing())`), as often as it
    steps. Ids in both directions are the server's; `ClientHost`
@@ -66,14 +71,36 @@ encoding):
    shared with viewers.
 
 Frames start with the version byte and a kind byte. The server takes a
-client's frame only up to 256 KiB, and decodes it without trusting it: a
-frame that doesn't decode is dropped with a text `error`; a message naming
-an instance that client can't see is dropped (in remote arguments it
-becomes nil); a click must be on a ClickDetector and a pose finite and
-within reach. The client owns its character as a Rook client does (the
-server takes its poses through network ownership, walking the character
-to each over the tick's steps as it does a viewer's). Viewers and full
-clients play in the same world.
+client's frame only up to 256 KiB, and decodes it without trusting it (the
+decoder allocates at most a fixed multiple of the frame's size, and every
+enum item must exist):
+
+- a frame that doesn't decode is dropped with a text `error`;
+- a message naming an instance that client can't see (or one destroyed)
+  is dropped; in remote arguments such an instance becomes nil, and so
+  does anything a script can't send (a raw reference is read as the
+  instance it names);
+- a client may fire or invoke only remotes, and reply only to invokes sent
+  to it; an invoke of something that isn't a RemoteFunction, or past 256
+  unanswered, is answered at once with an error;
+- a click must be on a ClickDetector its character is within
+  `MaxActivationDistance` of, a prompt an enabled ProximityPrompt in
+  Workspace within reach, triggered only once held its `HoldDuration`;
+- a pose must be finite, within reach, of sane speeds, and a rotation
+  (orthonormal, not mirrored).
+
+The client owns its character as a Rook client does (the server takes its
+poses through network ownership, walking each assembly the client moves to
+its newest pose over the tick's steps, as it does a viewer's). JSON `pose`
+messages are only for viewers. Viewers and full clients play in the same
+world.
+
+The server sends a client only remote calls and effects on instances it
+can see; a client joining late doesn't hear what was fired before; an
+invoke to a client that leaves, or to a viewer (which can't answer), fails
+in the invoking script. A connection a frame can't be sent to (closed, or
+over the agent's send budget) is closed with code 4002 and leaves: it
+missed part of the replication stream, so it rejoins.
 
 A frame is small: in the sample world a tick with one script-moved part is
 68 bytes, a walking character's pose 79 bytes up (43 when it faces along an
@@ -92,13 +119,24 @@ Kept small so they can go upstream:
   so it pushes the loose parts it walks into rather than nudging them.
 - `rook-lua`: asset ids pass to Luau as numbers (`mlua::Integer` is 32-bit
   on wasm32); a collected instance drops its pending Debris/ForceField
-  destroy (a destroyed character's ForceField job read a freed id).
-- `rook-engine`: `ServerHost::leave`, the counterpart of `join`;
-  `ServerHost::sees`; a client's reply to an invoke resumes it only if the
-  invoke went to that client; `session::wire`, the binary session protocol
-  below.
-- `rook-net`: a frame's updates carry each property once (the last), not
-  once per server step that changed it.
+  destroy (a destroyed character's ForceField job read a freed id);
+  `NetValue::map_instances` reads a raw `Ref` as the instance it names;
+  `is_net_datatype` and `prompt_position`, to vet what a client sends.
+- `rook-engine`: `ServerHost::leave`, the counterpart of `join`, which
+  fails the leaving client's unanswered invokes; `ServerHost::sees`;
+  `ServerHost::refuse` (fail an invoke no client can answer) and
+  `pending_invokes`; a client's reply to an invoke resumes it only if the
+  invoke went to that client; the server sends each client only remotes
+  and effects it can see (other instances in arguments become nil), and an
+  invoke of a non-RemoteFunction fails at once; a joining client doesn't
+  get what was sent before it joined; `ClientHost` holds a remote call
+  naming an instance it hasn't received until the update that brings it;
+  `session::wire`, the binary session protocol above.
+- `rook-net`: a frame's updates carry each property once, where it first
+  changed (so signals fire in the server's order), with its newest value;
+  `Source::sees` (visible and not destroyed).
+- `rook-dom`: `Dom::is_live` (reads a possibly collected id without
+  tripping the debug check) and `Attributes::from_vec`.
 - `rook-terrain`: `Grid::stored_chunks` and `Grid::put_stored_chunk`, so a
   grid crosses the network stored as it was.
 - `vendor/mlua`: mlua 0.12.2 with the Luau heap dump left out on WASI (no

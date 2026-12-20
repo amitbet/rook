@@ -13,7 +13,7 @@ mod client;
 mod server;
 
 pub use client::ClientHost;
-pub use server::{STARTER_PLAYER_COPIES, ServerHost};
+pub use server::{MAX_PENDING_INVOKES, STARTER_PLAYER_COPIES, ServerHost};
 
 use rustc_hash::FxHashMap;
 

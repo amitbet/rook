@@ -13,6 +13,9 @@ pub struct Source {
     /// Server instances this client made its own copy of first (by the
     /// client's id), adopted when they're first sent.
     adopted: FxHashMap<InstanceId, InstanceId>,
+    /// The properties [`Source::updates`] has described this call, kept
+    /// between calls so it doesn't allocate each frame.
+    described: rustc_hash::FxHashSet<(InstanceId, PropertyId)>,
 }
 
 impl Source {
@@ -22,6 +25,7 @@ impl Source {
             player,
             echoes: FxHashMap::default(),
             adopted: FxHashMap::default(),
+            described: rustc_hash::FxHashSet::default(),
         }
     }
 
@@ -40,6 +44,12 @@ impl Source {
 
     fn echoed(&self, id: InstanceId, property: PropertyId, value: &Value) -> bool {
         self.echoes.get(&(id, property)) == Some(value)
+    }
+
+    /// [`Source::visible`] for an id from outside the engine (a client's
+    /// message), which may name an instance collected since.
+    pub fn sees(&self, server: &Dom, id: InstanceId) -> bool {
+        server.is_live(id) && self.visible(server, id)
     }
 
     /// Whether `id` and all its ancestors may be seen by this client.
@@ -91,6 +101,13 @@ impl Source {
         let mut out = Vec::new();
         let mut destroyed = rustc_hash::FxHashSet::default();
         let mut adopted = Vec::new();
+        // A property each change journaled again goes once, where it first
+        // changed: each update carries the value as the server has it now,
+        // so a later one (a part a script moves every step, two steps to a
+        // network tick) would say nothing new, and keeping the first keeps
+        // its signals in the order the server's fired.
+        let mut described = std::mem::take(&mut self.described);
+        described.clear();
         let visible = |id| self.visible(server, id);
         let changes = server.journal().since(self.cursor);
         rook_types::count!(JournalReadReplication, changes.len());
@@ -118,6 +135,7 @@ impl Source {
                 }
                 // The property first: most entries are ones no client
                 // gets, and seeing whether one may costs a walk up the tree.
+                Change::Property { id, property } if !described.insert((*id, *property)) => {}
                 Change::Property { id, property }
                     if (*property == server.name_property()
                         || rule(*property) != Rule::Withheld)
@@ -181,7 +199,7 @@ impl Source {
                 _ => {}
             }
         }
-        dedup_properties(&mut out);
+        self.described = described;
         for id in adopted {
             self.adopted.remove(&id);
         }
@@ -223,27 +241,6 @@ impl Source {
                 .collect(),
         }
     }
-}
-
-/// Drop all but the last of each instance's property updates: each holds
-/// the value as the server has it now, so an earlier one says nothing the
-/// last doesn't (a part a script moves every frame, with two server steps
-/// to a network tick, would otherwise go twice). The last keeps its place
-/// after whatever came between.
-fn dedup_properties(out: &mut Vec<Update>) {
-    let mut seen = rustc_hash::FxHashSet::default();
-    let mut keep: Vec<bool> = (out.iter().rev())
-        .map(|u| match u {
-            Update::Property { id, property, .. } => seen.insert((*id, *property)),
-            _ => true,
-        })
-        .collect();
-    if keep.iter().all(|&k| k) {
-        return;
-    }
-    keep.reverse();
-    let mut keep = keep.into_iter();
-    out.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// A property's value as a client receives it, or `None` if it's withheld.

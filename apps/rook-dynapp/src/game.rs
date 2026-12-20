@@ -11,7 +11,7 @@ use rook_dom::InstanceId;
 use rook_engine::session::host::{ServerHost, ToClient, ToServer};
 use rook_engine::session::wire;
 use rook_engine::{DataModel, Options};
-use rook_lua::MessageType;
+use rook_lua::{MessageType, NetValue, RemoteKind};
 use rook_platform::endpoints::Endpoints;
 use rook_types::CFrame;
 use serde_json::{Value as Json, json};
@@ -37,6 +37,18 @@ const MAX_CLIENT_FRAME: usize = 256 << 10;
 /// part (a corrupt or hostile pose must not reach physics).
 const MAX_POSE_DISTANCE: f32 = 1e6;
 const MAX_POSE_SPEED: f32 = 1e4;
+/// Parts one client's poses move at once (its character and what scripts
+/// made it the owner of), each walked to over a tick's steps.
+const MAX_WALKS: usize = 32;
+/// How much farther than a ClickDetector's or ProximityPrompt's
+/// `MaxActivationDistance` a full client may reach: where the server has
+/// its character trails the client by the network's delay.
+const REACH_SLACK: f32 = 8.0;
+/// How much sooner than its `HoldDuration` a held prompt may trigger, for
+/// the same delay.
+const HOLD_SLACK: f64 = 0.25;
+/// Prompts one client may hold or have triggered at once.
+const MAX_PROMPTS: usize = 32;
 
 /// Something to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,11 +76,13 @@ struct Client {
     name: String,
     player: InstanceId,
     binary: bool,
-    /// The newest pose the viewer sent and the root it moves, not yet
-    /// walked to.
-    pose: Option<Pose>,
-    /// Where the last delivered pose put its part, and that part.
-    shown: Option<(InstanceId, CFrame)>,
+    /// The parts the client's poses move, each walked to over a tick's
+    /// steps.
+    walks: Vec<Walk>,
+    /// A full client's ProximityPrompts held (since when, in server time)
+    /// or triggered, so their releases are taken and a held one triggers
+    /// only once held long enough.
+    prompts: Vec<PromptHold>,
     /// The viewer sends input and the server walks its character (it
     /// joined with `"input": true`), rather than sending poses.
     input: bool,
@@ -79,6 +93,24 @@ struct Client {
     /// Rook's replication stream instead of the view, and simulates its
     /// own character.
     full: bool,
+}
+
+/// A part a client moves: its newest pose not yet walked to, and where the
+/// last one put it.
+#[derive(Debug, Clone, Copy)]
+struct Walk {
+    part: InstanceId,
+    pending: Option<Pose>,
+    shown: Option<CFrame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PromptHold {
+    prompt: InstanceId,
+    /// When the hold began, while it's held or once it lasted long enough.
+    held_since: Option<f64>,
+    holding: bool,
+    triggered: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -261,8 +293,8 @@ impl Game {
             name: name.clone(),
             player,
             binary: msg["binary"].as_bool().unwrap_or(false),
-            pose: None,
-            shown: None,
+            walks: Vec::new(),
+            prompts: Vec::new(),
             input: !full && msg["input"].as_bool().unwrap_or(false),
             seq: 0,
             full,
@@ -278,16 +310,13 @@ impl Game {
             // DataModel from (`ClientHost::new`).
             let welcome =
                 json!({"t":"welcome","name":name,"step":STEP,"wire":wire::VERSION,"db":db_hex()});
-            let mut sends = vec![
-                Out {
-                    conn: conn.to_owned(),
-                    frame: Frame::Text(welcome.to_string()),
-                },
-                Out {
-                    conn: conn.to_owned(),
-                    frame: Frame::Binary(wire::encode_joined(&joined)),
-                },
-            ];
+            let mut sends = vec![Out {
+                conn: conn.to_owned(),
+                frame: Frame::Text(welcome.to_string()),
+            }];
+            let frame = wire::encode_joined(&joined);
+            debug_assert!(wire::decode_joined(&frame).is_ok(), "what encodes decodes");
+            sends.extend(binary(conn, frame));
             sends.extend(others);
             return sends;
         }
@@ -314,29 +343,52 @@ impl Game {
     /// viewer's pace instead of jumping once a tick.
     fn walk(&mut self, alpha: f32) {
         for index in 0..self.clients.len() {
-            let Some(pose) = self.clients[index].pose else {
-                continue;
-            };
-            let cframe = match self.clients[index].shown {
-                Some((part, from)) if part == pose.part && alpha < 1.0 => {
-                    from.lerp(pose.cframe, alpha)
+            for w in 0..self.clients[index].walks.len() {
+                let walk = &mut self.clients[index].walks[w];
+                let Some(pose) = walk.pending else {
+                    continue;
+                };
+                let cframe = match walk.shown {
+                    Some(from) if alpha < 1.0 => from.lerp(pose.cframe, alpha),
+                    _ => pose.cframe,
+                };
+                if alpha >= 1.0 {
+                    walk.pending = None;
+                    walk.shown = Some(pose.cframe);
                 }
-                _ => pose.cframe,
-            };
-            if alpha >= 1.0 {
-                self.clients[index].pose = None;
-                self.clients[index].shown = Some((pose.part, pose.cframe));
+                self.host.deliver(
+                    index,
+                    ToServer::Pose {
+                        part: pose.part,
+                        cframe,
+                        linear: pose.linear,
+                        angular: pose.angular,
+                    },
+                );
             }
-            self.host.deliver(
-                index,
-                ToServer::Pose {
-                    part: pose.part,
-                    cframe,
-                    linear: pose.linear,
-                    angular: pose.angular,
-                },
-            );
         }
+    }
+
+    /// Take a client's newest pose of a part, to walk to over the next
+    /// tick's steps: one per part, however many came since the last.
+    fn take_pose(&mut self, index: usize, pose: Pose) {
+        let walks = &mut self.clients[index].walks;
+        if let Some(walk) = walks.iter_mut().find(|w| w.part == pose.part) {
+            walk.pending = Some(pose);
+            return;
+        }
+        if walks.len() >= MAX_WALKS {
+            // Forget a part it no longer moves, if there's one.
+            let Some(idle) = walks.iter().position(|w| w.pending.is_none()) else {
+                return;
+            };
+            walks.remove(idle);
+        }
+        walks.push(Walk {
+            part: pose.part,
+            pending: Some(pose),
+            shown: None,
+        });
     }
 
     /// How an input viewer wants its character to move: `move` is a world
@@ -412,15 +464,23 @@ impl Game {
     }
 
     /// Where the viewer's own simulation put its character.
+    /// Only for a viewer that sends poses (not an input viewer, and not a
+    /// full client, which sends them in its binary frames).
     fn pose(&mut self, conn: &str, msg: &Json) {
         let Some(index) = self.index(conn) else {
             return;
         };
+        if self.clients[index].full || self.clients[index].input {
+            return;
+        }
         let Some(cframe) = cframe_of(&msg["cf"]) else {
             return;
         };
         let linear = vec3_of(&msg["lv"]).unwrap_or(Vec3::ZERO);
         let angular = vec3_of(&msg["av"]).unwrap_or(Vec3::ZERO);
+        if !sane_pose(&cframe, linear, angular) {
+            return;
+        }
         let player = self.clients[index].player;
         let root = {
             let dom = &self.host.server().runtime().world().dom;
@@ -430,12 +490,15 @@ impl Game {
             })
         };
         if let Some(part) = root {
-            self.clients[index].pose = Some(Pose {
-                part,
-                cframe,
-                linear,
-                angular,
-            });
+            self.take_pose(
+                index,
+                Pose {
+                    part,
+                    cframe,
+                    linear,
+                    angular,
+                },
+            );
         }
     }
 
@@ -476,18 +539,15 @@ impl Game {
                     cframe,
                     linear,
                     angular,
-                }) => {
-                    let pending = self.clients[index].pose.take();
-                    if let Some(earlier) = pending.filter(|p| p.part != part) {
-                        self.deliver_pose(index, earlier);
-                    }
-                    self.clients[index].pose = Some(Pose {
+                }) => self.take_pose(
+                    index,
+                    Pose {
                         part,
                         cframe,
                         linear,
                         angular,
-                    });
-                }
+                    },
+                ),
                 Some(msg) => self.host.deliver(index, msg),
                 None => {}
             }
@@ -496,69 +556,176 @@ impl Game {
         Vec::new()
     }
 
-    fn deliver_pose(&mut self, index: usize, pose: Pose) {
-        self.clients[index].shown = Some((pose.part, pose.cframe));
-        self.host.deliver(
-            index,
-            ToServer::Pose {
-                part: pose.part,
-                cframe: pose.cframe,
-                linear: pose.linear,
-                angular: pose.angular,
-            },
-        );
-    }
-
     /// What a full client sent, if the server takes it: a client in a
-    /// browser may send anything, so every instance it names must be one
-    /// it can see (others in remote arguments become nil, as Roblox
-    /// delivers an instance the receiver can't see), a click must be on a
-    /// ClickDetector, and a pose must be finite and within reach.
-    fn vet(&self, index: usize, msg: ToServer) -> Option<ToServer> {
+    /// browser may send anything. Every instance it names must be one it
+    /// can see (others in remote arguments become nil, as Roblox delivers
+    /// an instance the receiver can't see), and remote arguments only what
+    /// a script can send. A click or prompt must be one its character
+    /// could reach, of a prompt that's enabled and held long enough; a
+    /// pose must be a rigid one, finite and within reach.
+    fn vet(&mut self, index: usize, msg: ToServer) -> Option<ToServer> {
         let sees = |id: InstanceId| self.host.sees(index, id);
         match msg {
             ToServer::Remote(mut m) => {
-                if m.remote.is_some_and(|r| !sees(r)) {
+                let to_server = matches!(
+                    m.kind,
+                    RemoteKind::FireServer
+                        | RemoteKind::InvokeServer { .. }
+                        | RemoteKind::Reply { .. }
+                );
+                if !to_server || m.remote.is_some_and(|r| !sees(r)) {
                     return None;
                 }
                 for arg in &mut m.args {
+                    // References first: a raw one becomes the instance.
                     arg.map_instances(&|id| sees(id).then_some(id));
+                    scriptable(arg);
                 }
                 Some(ToServer::Remote(m))
             }
             ToServer::Click { detector, event } => {
                 let dom = &self.host.server().runtime().world().dom;
-                (sees(detector) && dom.is_a(detector, "ClickDetector"))
-                    .then_some(ToServer::Click { detector, event })
+                let ok = sees(detector)
+                    && dom.is_a(detector, "ClickDetector")
+                    && (event == "MouseHoverLeave" || self.reaches_detector(index, detector));
+                ok.then_some(ToServer::Click { detector, event })
             }
             ToServer::MoveTool { tool, parent, grip } => {
                 (sees(tool) && sees(parent)).then_some(ToServer::MoveTool { tool, parent, grip })
             }
             ToServer::ActivateTool(a) => sees(a.tool).then_some(ToServer::ActivateTool(a)),
-            ToServer::Prompt(p) => sees(p.prompt).then_some(ToServer::Prompt(p)),
+            ToServer::Prompt(p) => {
+                (sees(p.prompt) && self.prompt_allowed(index, p)).then_some(ToServer::Prompt(p))
+            }
             ToServer::Pose {
                 part,
                 cframe,
                 linear,
                 angular,
-            } => {
-                let r = cframe.rotation;
-                let sane = cframe.position.is_finite()
-                    && cframe.position.abs().max_element() < MAX_POSE_DISTANCE
-                    && [r.x_axis, r.y_axis, r.z_axis]
-                        .iter()
-                        .all(|c| c.is_finite() && (c.length() - 1.0).abs() < 1e-2)
-                    && [linear, angular]
-                        .iter()
-                        .all(|v| v.is_finite() && v.length() < MAX_POSE_SPEED);
-                (sane && sees(part)).then_some(ToServer::Pose {
-                    part,
-                    cframe,
-                    linear,
-                    angular,
-                })
-            }
+            } => (sane_pose(&cframe, linear, angular) && sees(part)).then_some(ToServer::Pose {
+                part,
+                cframe,
+                linear,
+                angular,
+            }),
         }
+    }
+
+    /// Where client `index`'s character is on the server.
+    fn character_position(&self, index: usize) -> Option<Vec3> {
+        let dom = &self.host.server().runtime().world().dom;
+        let root = rook_lua::character_root(dom, self.clients[index].player)?;
+        Some(dom.cframe_property(root, "CFrame")?.position)
+    }
+
+    /// Whether client `index`'s character is within the detector's
+    /// `MaxActivationDistance` (and the slack) of the part it's in, or of
+    /// a part of the Model it's in.
+    fn reaches_detector(&self, index: usize, detector: InstanceId) -> bool {
+        let Some(from) = self.character_position(index) else {
+            return false;
+        };
+        let dom = &self.host.server().runtime().world().dom;
+        let max = dom
+            .float_property(detector, "MaxActivationDistance")
+            .unwrap_or(32.0)
+            + REACH_SLACK;
+        let Some(owner) = dom.parent(detector) else {
+            return false;
+        };
+        let near = |part: InstanceId| {
+            dom.is_a(part, "BasePart") && box_distance(dom, part, from).is_some_and(|d| d <= max)
+        };
+        if dom.is_a(owner, "BasePart") {
+            return near(owner);
+        }
+        dom.is_a(owner, "Model") && dom.descendants(owner).into_iter().any(near)
+    }
+
+    /// A prompt action from client `index`: a press must be of an enabled
+    /// prompt in Workspace its character reaches, a trigger of a held
+    /// prompt must come once it's been held its `HoldDuration`, and a
+    /// release must follow its press.
+    fn prompt_allowed(&mut self, index: usize, action: rook_lua::PromptAction) -> bool {
+        use rook_lua::PromptActionKind as Kind;
+        let now = self.host.server().now();
+        let prompt = action.prompt;
+        let held = (self.clients[index].prompts.iter()).position(|h| h.prompt == prompt);
+        let pressable = {
+            let dom = &self.host.server().runtime().world().dom;
+            let workspace = dom.find_service("Workspace");
+            let max = dom
+                .float_property(prompt, "MaxActivationDistance")
+                .unwrap_or(10.0)
+                + REACH_SLACK;
+            dom.is_a(prompt, "ProximityPrompt")
+                && dom.bool_property(prompt, "Enabled") != Some(false)
+                && workspace.is_some_and(|ws| dom.is_ancestor_of(ws, prompt))
+                && self.character_position(index).is_some_and(|from| {
+                    rook_lua::prompt_position(dom, prompt)
+                        .is_some_and(|at| at.distance(from) <= max)
+                })
+        };
+        let hold = {
+            let dom = &self.host.server().runtime().world().dom;
+            dom.number_property(prompt, "HoldDuration").unwrap_or(0.0)
+        };
+        let held_long_enough = |h: &PromptHold| {
+            h.held_since
+                .is_some_and(|since| now - since + HOLD_SLACK >= hold)
+        };
+        let prompts = &mut self.clients[index].prompts;
+        let entry = match held {
+            Some(i) => i,
+            None => {
+                // Only a press starts one; a release of nothing is refused.
+                let press = matches!(action.kind, Kind::HoldBegan | Kind::Triggered);
+                if !press || !pressable || prompts.len() >= MAX_PROMPTS {
+                    return false;
+                }
+                prompts.push(PromptHold {
+                    prompt,
+                    held_since: None,
+                    holding: false,
+                    triggered: false,
+                });
+                prompts.len() - 1
+            }
+        };
+        let h = &mut prompts[entry];
+        let ok = match action.kind {
+            Kind::HoldBegan => {
+                let ok = pressable && hold > 0.0;
+                if ok {
+                    h.held_since = Some(now);
+                    h.holding = true;
+                }
+                ok
+            }
+            // Fired as a hold completes (then `Triggered`) or is let go
+            // early, which forgets it.
+            Kind::HoldEnded => {
+                let ok = std::mem::take(&mut h.holding);
+                if !held_long_enough(h) {
+                    h.held_since = None;
+                }
+                ok
+            }
+            Kind::Triggered => {
+                let ok = pressable && (hold <= 0.0 || held_long_enough(h));
+                if ok {
+                    h.triggered = true;
+                    h.held_since = None;
+                    h.holding = false;
+                }
+                ok
+            }
+            Kind::TriggerEnded => std::mem::take(&mut h.triggered),
+        };
+        if !h.holding && !h.triggered && h.held_since.is_none() {
+            prompts.remove(entry);
+        }
+        ok
     }
 
     fn chat(&self, conn: &str, msg: &Json) -> Vec<Out> {
@@ -598,10 +765,10 @@ impl Game {
         // keeps them until taken.
         let mut batches: Vec<Vec<ToClient>> = vec![Vec::new(); self.clients.len()];
         for (index, m) in self.host.outgoing() {
-            if let Some(batch) = batches.get_mut(index)
-                && self.clients[index].full
-            {
-                batch.push(m);
+            match batches.get_mut(index) {
+                Some(batch) if self.clients[index].full => batch.push(m),
+                // A viewer can't answer an invoke: it fails now.
+                _ => self.host.refuse(&m),
             }
         }
         let updates = self.host.updates();
@@ -623,10 +790,7 @@ impl Game {
                     full.push(update);
                 }
                 if !full.is_empty() {
-                    out.push(Out {
-                        conn: client.conn.clone(),
-                        frame: Frame::Binary(wire::encode_to_client(&full)),
-                    });
+                    out.extend(binary(&client.conn, wire::encode_to_client(&full)));
                 }
                 continue;
             }
@@ -685,6 +849,60 @@ impl Game {
             });
         }
     }
+}
+
+/// A binary frame as the WebSocket messages that carry it (`wire::split`:
+/// the agent takes messages up to 1 MiB).
+fn binary(conn: &str, frame: Vec<u8>) -> impl Iterator<Item = Out> + '_ {
+    wire::split(frame).into_iter().map(move |piece| Out {
+        conn: conn.to_owned(),
+        frame: Frame::Binary(piece),
+    })
+}
+
+/// Only what a script can send in a remote call: datatypes it has (not
+/// raw references, enums or attribute maps, which become nil), in tables
+/// whose nil keys go.
+fn scriptable(v: &mut NetValue) {
+    match v {
+        NetValue::Data(d) if !rook_lua::is_net_datatype(d) => *v = NetValue::Nil,
+        NetValue::Table(entries) => {
+            for (k, v) in entries.iter_mut() {
+                scriptable(k);
+                scriptable(v);
+            }
+            entries.retain(|(k, _)| *k != NetValue::Nil);
+        }
+        _ => {}
+    }
+}
+
+/// How far `from` is from `part`'s box (0 inside it).
+fn box_distance(dom: &rook_dom::Dom, part: InstanceId, from: Vec3) -> Option<f32> {
+    let cf = dom.cframe_property(part, "CFrame")?;
+    let half = dom.vector3_property(part, "Size")? * 0.5;
+    let local = cf.rotation.transpose() * (from - cf.position);
+    Some((local.abs() - half).max(Vec3::ZERO).length())
+}
+
+/// A pose the server may take: finite, within reach of the origin and of a
+/// sane speed, its rotation a rotation (orthonormal, not a reflection).
+fn sane_pose(cframe: &CFrame, linear: Vec3, angular: Vec3) -> bool {
+    let r = cframe.rotation;
+    let [x, y, z] = [r.x_axis, r.y_axis, r.z_axis];
+    let unit = |c: Vec3| c.is_finite() && (c.length() - 1.0).abs() < 1e-2;
+    cframe.position.is_finite()
+        && cframe.position.abs().max_element() < MAX_POSE_DISTANCE
+        && unit(x)
+        && unit(y)
+        && unit(z)
+        && x.dot(y).abs() < 1e-2
+        && y.dot(z).abs() < 1e-2
+        && z.dot(x).abs() < 1e-2
+        && r.determinant() > 0.0
+        && [linear, angular]
+            .iter()
+            .all(|v| v.is_finite() && v.length() < MAX_POSE_SPEED)
 }
 
 /// The reflection database's fingerprint as the handshake carries it.

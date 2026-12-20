@@ -177,6 +177,19 @@ impl Dom {
         self.slot(id)
     }
 
+    /// Whether `id` names a live instance, for an id from outside the
+    /// engine (a network peer's message), which may name one collected
+    /// since: unlike [`Dom::get`], that is an answer here, not a bug.
+    pub fn is_live(&self, id: InstanceId) -> bool {
+        #[cfg(debug_assertions)]
+        if self.freed.contains(&id) {
+            return false;
+        }
+        self.instances
+            .get(id)
+            .is_some_and(|inst| !inst.is_destroyed())
+    }
+
     /// Every read of an instance goes through here or [`Dom::slot_mut`].
     fn slot(&self, id: InstanceId) -> Option<&Instance> {
         self.check_not_freed(id);

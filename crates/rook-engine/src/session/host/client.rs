@@ -16,6 +16,11 @@ pub struct ClientHost {
     /// called in the same server frame), tried again after the next
     /// updates.
     pub(super) early_effects: Vec<(InstanceId, EffectCall)>,
+    /// Remote calls and Tool activations naming server instances that
+    /// hadn't replicated yet (a script made one and sent it in the same
+    /// frame), and any that came after them, delivered after the next
+    /// updates: the instance arrives first, as on Roblox.
+    pub(super) early_messages: Vec<ToClient>,
     /// The pose last sent for each assembly the client owns, by the
     /// server's id of its root, so a still one sends nothing.
     pub(super) last_poses: FxHashMap<InstanceId, ToServer>,
@@ -84,6 +89,7 @@ impl ClientHost {
             calls: FxHashMap::default(),
             next_call: 0,
             early_effects: Vec::new(),
+            early_messages: Vec::new(),
             last_poses: FxHashMap::default(),
             owned: rook_lua::OwnedHere::default(),
             hover_out: Vec::new(),
@@ -150,6 +156,44 @@ impl ClientHost {
     }
 
     pub fn deliver(&mut self, msg: &ToClient) {
+        let waits = match msg {
+            ToClient::Remote(m) => !self.early_messages.is_empty() || !self.knows_all(m),
+            ToClient::ActivateTool(a) => {
+                !self.early_messages.is_empty() || self.sink.client_id(a.tool).is_none()
+            }
+            _ => false,
+        };
+        if waits {
+            self.early_messages.push(msg.clone());
+            return;
+        }
+        self.deliver_now(msg);
+        if matches!(msg, ToClient::Updates { .. }) {
+            for early in std::mem::take(&mut self.early_messages) {
+                self.deliver_now(&early);
+            }
+        }
+    }
+
+    /// Whether every server instance `m` names has replicated here.
+    fn knows_all(&self, m: &RemoteMessage) -> bool {
+        fn known(sink: &Sink, v: &NetValue) -> bool {
+            match v {
+                NetValue::Instance(id) => sink.client_id(*id).is_some(),
+                NetValue::Data(Value::Ref(Some(r))) => {
+                    sink.client_id(InstanceId::from_ref(*r)).is_some()
+                }
+                NetValue::Table(entries) => entries
+                    .iter()
+                    .all(|(k, v)| known(sink, k) && known(sink, v)),
+                _ => true,
+            }
+        }
+        m.remote.is_none_or(|r| self.sink.client_id(r).is_some())
+            && m.args.iter().all(|a| known(&self.sink, a))
+    }
+
+    fn deliver_now(&mut self, msg: &ToClient) {
         let rt = self.client.runtime();
         match msg {
             &ToClient::Updates { time, ref updates } => {

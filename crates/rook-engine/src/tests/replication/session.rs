@@ -1,4 +1,6 @@
+use crate::session::host::{ServerHost, ToClient, ToServer};
 use crate::tests::*;
+use rook_lua::{RemoteKind, RemoteMessage};
 
 #[test]
 fn session_join_runs_local_scripts_where_roblox_does() {
@@ -581,4 +583,201 @@ fn the_physics_world_is_built_while_loading() {
         built(session.client(index).unwrap()),
         "the client's world isn't built"
     );
+}
+
+/// An instance a server script makes and sends in the same frame arrives
+/// before the event, so the client's handler gets it, not nil.
+#[test]
+fn an_instance_sent_as_it_is_made_arrives_first() {
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    add_under(&server, rs, "RemoteEvent", "Notice", "");
+    add_local_script(
+        &server,
+        "Listen",
+        r#"
+        game:GetService("ReplicatedStorage").Notice.OnClientEvent:Connect(function(f, t)
+            print(typeof(f), f and f.Name, typeof(t.inner))
+        end)
+        "#,
+    );
+    add_script(
+        &server,
+        "ServerScriptService",
+        "Main",
+        r#"
+        task.wait(0.3)
+        local f = Instance.new("Folder")
+        f.Name = "Fresh"
+        f.Parent = workspace
+        game:GetService("ReplicatedStorage").Notice:FireAllClients(f, { inner = f })
+        "#,
+    );
+    server.start();
+    let mut session = Session::new(server, Options::default());
+    let index = session.join("Player1", 1).unwrap();
+    session.run_for(0.6);
+    assert_eq!(
+        lines(session.client(index).unwrap()),
+        ["Instance Fresh Instance"]
+    );
+}
+
+/// Remotes a client can't see (in ServerStorage) never reach it, and an
+/// invoke through one fails instead of waiting for good.
+#[test]
+fn clients_hear_only_remotes_they_can_see() {
+    let mut server = Server::new(&Options::default()).unwrap();
+    let ss = service(&server, "ServerStorage");
+    add_under(&server, ss, "RemoteEvent", "Hidden", "");
+    add_under(&server, ss, "RemoteFunction", "HiddenFn", "");
+    add_script(
+        &server,
+        "ServerScriptService",
+        "Main",
+        r#"
+        local ss = game:GetService("ServerStorage")
+        local p = game.Players.PlayerAdded:Wait()
+        task.wait(0.2)
+        ss.Hidden:FireAllClients("secret")
+        print("invoke", pcall(function() return ss.HiddenFn:InvokeClient(p) end))
+        "#,
+    );
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("Player1", 1).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        host.step();
+        seen.extend(host.outgoing());
+        host.updates();
+    }
+    assert!(
+        !seen.iter().any(|(_, m)| matches!(m, ToClient::Remote(_))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        lines(host.server()),
+        ["invoke false RemoteFunction is not replicated"]
+    );
+}
+
+/// A player who leaves while the server's script waits on their answer
+/// makes the invoke fail, and a FireAllClients from before someone joined
+/// isn't theirs.
+#[test]
+fn leaving_fails_invokes_and_joining_misses_earlier_events() {
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    add_under(&server, rs, "RemoteFunction", "Ask", "");
+    add_under(&server, rs, "RemoteEvent", "News", "");
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("First", 1).unwrap();
+    host.server()
+        .run_extra_script(
+            r#"
+            local rs = game:GetService("ReplicatedStorage")
+            rs.News:FireAllClients("early")
+            task.spawn(function()
+                print("ask", pcall(function() return rs.Ask:InvokeClient(game.Players.First) end))
+            end)
+            "#,
+        )
+        .unwrap();
+    let (second, _) = host.join("Second", 2).unwrap();
+    let out = host.outgoing();
+    assert!(
+        out.iter().all(|(i, _)| *i != second),
+        "the later player heard what came before: {out:?}"
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|(_, m)| matches!(m, ToClient::Remote(_)))
+            .count(),
+        2,
+        "the first player hears the event and the invoke"
+    );
+    host.leave(0);
+    assert_eq!(lines(host.server()), ["ask false Player has left the game"]);
+}
+
+/// A client's invoke of something that isn't a RemoteFunction, or with no
+/// remote, is answered with an error at once and leaves nothing waiting.
+#[test]
+fn invokes_of_what_cannot_answer_fail_at_once() {
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    let event = add_under(&server, rs, "RemoteEvent", "NotAFunction", "");
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("Player1", 1).unwrap();
+    host.outgoing();
+    for (call, remote) in [(1, Some(event)), (2, None)] {
+        host.deliver(
+            0,
+            ToServer::Remote(RemoteMessage {
+                remote,
+                kind: RemoteKind::InvokeServer { call },
+                args: Vec::new(),
+            }),
+        );
+    }
+    assert_eq!(host.pending_invokes(0), 0);
+    let replies: Vec<_> = host
+        .outgoing()
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            ToClient::Remote(RemoteMessage {
+                kind: RemoteKind::Reply { call, ok: false },
+                ..
+            }) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, [1, 2]);
+}
+
+/// A client may keep only so many invokes waiting on the server's scripts;
+/// past that, one is answered with an error at once.
+#[test]
+fn a_client_keeps_only_so_many_invokes_waiting() {
+    use crate::session::host::MAX_PENDING_INVOKES;
+    let mut server = Server::new(&Options::default()).unwrap();
+    let rs = service(&server, "ReplicatedStorage");
+    let function = add_under(&server, rs, "RemoteFunction", "Slow", "");
+    add_script(
+        &server,
+        "ServerScriptService",
+        "Slow",
+        "game.ReplicatedStorage.Slow.OnServerInvoke = function() task.wait(1e6) end",
+    );
+    server.start();
+    let mut host = ServerHost::new(server);
+    host.join("Player1", 1).unwrap();
+    host.step();
+    host.outgoing();
+    let over = MAX_PENDING_INVOKES as u64 + 1;
+    for call in 1..=over {
+        host.deliver(
+            0,
+            ToServer::Remote(RemoteMessage {
+                remote: Some(function),
+                kind: RemoteKind::InvokeServer { call },
+                args: Vec::new(),
+            }),
+        );
+    }
+    host.step();
+    assert_eq!(host.pending_invokes(0), MAX_PENDING_INVOKES);
+    let refused: Vec<_> = (host.outgoing().into_iter())
+        .filter_map(|(_, m)| match m {
+            ToClient::Remote(RemoteMessage {
+                kind: RemoteKind::Reply { call, ok: false },
+                ..
+            }) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [over]);
 }

@@ -36,11 +36,27 @@
 //! # Untrusted input
 //!
 //! The server decodes [`ToServer`] from anyone who connects, so decoding
-//! never panics: it checks every length against the bytes left (a count of
-//! `n` items needs at least `n` bytes, so nothing allocates more than the
-//! frame's size times an item's size), caps nesting ([`MAX_NET_DEPTH`],
-//! [`MAX_NODE_DEPTH`]) and terrain chunks ([`MAX_DENSE_CHUNKS`]), checks
-//! ids against the database, and returns a [`WireError`] instead.
+//! never panics, and returns a [`WireError`] instead of reading what it
+//! can't trust. Every count is checked against the bytes left (an item
+//! takes at least so many), and what decoding reserves for it is charged
+//! to a budget of [`BUDGET_PER_BYTE`] times the frame's size: an honest
+//! frame's items each own bytes of their own, so they always fit, while
+//! nested counts that claim the same bytes again run out of it. Instance
+//! trees decode without recursion; remote-call tables nest at most
+//! [`MAX_NET_DEPTH`] deep, as deep as a script's copy of a table goes, so
+//! whatever encodes also decodes. Class, property and enum ids, and enum
+//! items, must be the database's.
+//!
+//! Terrain voxels (in server-to-client frames only) are exempt from the
+//! budget: a chunk of one material takes a few bytes and decodes to 32768
+//! voxels, and a client holds whatever terrain its server has anyway.
+//!
+//! # Large frames
+//!
+//! A WebSocket message may be capped below a frame's size (the DynApp
+//! agent's at 1 MiB). [`split`] cuts a frame into pieces of at most
+//! [`MAX_PIECE`] bytes, each `[VERSION, 4, last]` and a slice, and a
+//! [`Reassembler`] joins them.
 
 use std::sync::OnceLock;
 
@@ -66,18 +82,19 @@ pub const VERSION: u8 = 1;
 const KIND_JOINED: u8 = 1;
 const KIND_TO_CLIENT: u8 = 2;
 const KIND_TO_SERVER: u8 = 3;
+const KIND_PIECE: u8 = 4;
 
 /// Deepest nesting of remote-call tables (and attribute maps in values),
 /// as deep as `rook_lua` copies a Luau table.
 pub const MAX_NET_DEPTH: u32 = 64;
-/// Deepest instance tree in a snapshot or a placed subtree.
-pub const MAX_NODE_DEPTH: u32 = 512;
-/// Dense terrain chunks in one frame: each decodes to 32768 voxels from as
-/// little as a few bytes, so they're capped apart from the frame's size.
-pub const MAX_DENSE_CHUNKS: u32 = 1024;
-/// Attributes of one instance (each is checked against the others as it's
-/// added).
-pub const MAX_ATTRIBUTES: usize = 4096;
+/// What decoding may reserve, per byte of the frame (plus
+/// [`BUDGET_BASE`]). No item in memory is more than this many times its
+/// smallest encoding, which `budget_covers_every_item` checks.
+pub const BUDGET_PER_BYTE: usize = 128;
+pub const BUDGET_BASE: usize = 1 << 20;
+/// The largest piece [`split`] makes: under the DynApp agent's 1 MiB
+/// WebSocket message limit, with room to spare.
+pub const MAX_PIECE: usize = 900 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
@@ -183,8 +200,7 @@ pub fn decode_joined(bytes: &[u8]) -> Result<Joined> {
         return Err(WireError::Database { got, want });
     }
     let root = r.node()?;
-    let n = r.count(2)?;
-    let mut services = Vec::with_capacity(n);
+    let (n, mut services) = r.vec::<(String, Node)>(9)?;
     for _ in 0..n {
         services.push((r.string()?, r.node()?));
     }
@@ -216,8 +232,7 @@ pub fn encode_to_client(messages: &[ToClient]) -> Vec<u8> {
 
 pub fn decode_to_client(bytes: &[u8]) -> Result<Vec<ToClient>> {
     let mut r = Reader::frame(bytes, KIND_TO_CLIENT, "ToClient")?;
-    let n = r.count(1)?;
-    let mut out = Vec::with_capacity(n);
+    let (n, mut out) = r.vec::<ToClient>(2)?;
     for _ in 0..n {
         out.push(r.client_message()?);
     }
@@ -239,13 +254,77 @@ pub fn encode_to_server(messages: &[ToServer]) -> Vec<u8> {
 /// Safe on untrusted input (the module documentation says how).
 pub fn decode_to_server(bytes: &[u8]) -> Result<Vec<ToServer>> {
     let mut r = Reader::frame(bytes, KIND_TO_SERVER, "ToServer")?;
-    let n = r.count(1)?;
-    let mut out = Vec::with_capacity(n);
+    let (n, mut out) = r.vec::<ToServer>(4)?;
     for _ in 0..n {
         out.push(r.server_message()?);
     }
     r.end()?;
     Ok(out)
+}
+
+/// `frame` as the messages to send: itself if it's at most [`MAX_PIECE`]
+/// bytes, else pieces a [`Reassembler`] joins.
+pub fn split(frame: Vec<u8>) -> Vec<Vec<u8>> {
+    if frame.len() <= MAX_PIECE {
+        return vec![frame];
+    }
+    let body = MAX_PIECE - 3;
+    let n = frame.len().div_ceil(body);
+    (frame.chunks(body).enumerate())
+        .map(|(i, slice)| {
+            let mut piece = Vec::with_capacity(slice.len() + 3);
+            piece.extend_from_slice(&[VERSION, KIND_PIECE, u8::from(i + 1 == n)]);
+            piece.extend_from_slice(slice);
+            piece
+        })
+        .collect()
+}
+
+/// Joins the pieces [`split`] made back into frames, up to a limit.
+#[derive(Debug)]
+pub struct Reassembler {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Reassembler {
+    /// Frames of at most `limit` bytes.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    /// The frame `message` completes, if it does: a whole frame is itself,
+    /// a piece waits for the last of its frame. A piece out of place, or a
+    /// frame over the limit, fails and starts over.
+    pub fn push<'a>(&'a mut self, message: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        let (piece, last, body) = match message {
+            [VERSION, KIND_PIECE, last @ (0 | 1), body @ ..] => (true, *last == 1, body),
+            [VERSION, KIND_PIECE, ..] => {
+                self.buf.clear();
+                return Err(WireError::Invalid("piece"));
+            }
+            _ => (false, true, message),
+        };
+        if !piece {
+            if !self.buf.is_empty() {
+                self.buf.clear();
+                return Err(WireError::Invalid("frame between pieces"));
+            }
+            return Ok(Some(std::borrow::Cow::Borrowed(message)));
+        }
+        if self.buf.len() + body.len() > self.limit {
+            self.buf = Vec::new();
+            return Err(WireError::Invalid("frame size"));
+        }
+        self.buf.extend_from_slice(body);
+        if !last {
+            return Ok(None);
+        }
+        Ok(Some(std::borrow::Cow::Owned(std::mem::take(&mut self.buf))))
+    }
 }
 
 // --- Writing --------------------------------------------------------------
@@ -1048,8 +1127,8 @@ struct Reader<'a> {
     pos: usize,
     /// Remote-call table and attribute-map nesting.
     net_depth: u32,
-    node_depth: u32,
-    dense_chunks: u32,
+    /// Bytes decoding may still reserve.
+    budget: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -1076,8 +1155,7 @@ impl<'a> Reader<'a> {
             buf,
             pos: 2,
             net_depth: 0,
-            node_depth: 0,
-            dense_chunks: 0,
+            budget: buf.len().saturating_mul(BUDGET_PER_BYTE) + BUDGET_BASE,
         })
     }
 
@@ -1153,6 +1231,25 @@ impl<'a> Reader<'a> {
 
     /// A count of items each at least `min` bytes long, which must fit in
     /// what's left.
+    /// A count of items each at least `min` bytes long, and room for them,
+    /// charged to the budget.
+    fn vec<T>(&mut self, min: usize) -> Result<(usize, Vec<T>)> {
+        debug_assert!(
+            size_of::<T>() <= BUDGET_PER_BYTE * min,
+            "{} is too big for its {min}-byte encoding",
+            std::any::type_name::<T>()
+        );
+        let n = self.count(min)?;
+        let bytes = n.saturating_mul(size_of::<T>());
+        if bytes > self.budget {
+            return Err(WireError::Invalid(
+                "frame contents (more than its size allows)",
+            ));
+        }
+        self.budget -= bytes;
+        Ok((n, Vec::with_capacity(n)))
+    }
+
     fn count(&mut self, min: usize) -> Result<usize> {
         let n = self.var()?;
         if n > (self.remaining() / min.max(1)) as u64 {
@@ -1281,8 +1378,7 @@ impl<'a> Reader<'a> {
                 Value::Color3uint8(rook_types::Color3uint8::new(r, g, b))
             }
             tag::COLOR_SEQUENCE => {
-                let n = self.count(16)?;
-                let mut keypoints = Vec::with_capacity(n);
+                let (n, mut keypoints) = self.vec::<rook_types::ColorSequenceKeypoint>(16)?;
                 for _ in 0..n {
                     let time = self.f32()?;
                     let c = self.vec3()?;
@@ -1353,8 +1449,7 @@ impl<'a> Reader<'a> {
                 Value::NumberRange(rook_types::NumberRange::new(self.f32()?, self.f32()?))
             }
             tag::NUMBER_SEQUENCE => {
-                let n = self.count(12)?;
-                let mut keypoints = Vec::with_capacity(n);
+                let (n, mut keypoints) = self.vec::<rook_types::NumberSequenceKeypoint>(12)?;
                 for _ in 0..n {
                     let v = self.vec3()?;
                     keypoints.push(rook_types::NumberSequenceKeypoint::new(v.x, v.y, v.z));
@@ -1406,8 +1501,7 @@ impl<'a> Reader<'a> {
             }
             tag::STRING => Value::String(self.string()?),
             tag::TAGS => {
-                let n = self.count(1)?;
-                let mut tags = Vec::with_capacity(n);
+                let (n, mut tags) = self.vec::<String>(1)?;
                 for _ in 0..n {
                     tags.push(self.string()?);
                 }
@@ -1451,17 +1545,11 @@ impl<'a> Reader<'a> {
     }
 
     fn attributes(&mut self) -> Result<Attributes> {
-        let n = self.count(2)?;
-        if n > MAX_ATTRIBUTES {
-            return Err(WireError::Invalid("attribute count"));
-        }
-        let mut a = Attributes::default();
+        let (n, mut entries) = self.vec::<(String, Value)>(2)?;
         for _ in 0..n {
-            let k = self.string()?;
-            let v = self.value()?;
-            a.insert(k, v);
+            entries.push((self.string()?, self.value()?));
         }
-        Ok(a)
+        Ok(Attributes::from_vec(entries))
     }
 
     fn property(&mut self) -> Result<PropertyId> {
@@ -1472,11 +1560,29 @@ impl<'a> Reader<'a> {
         Ok(PropertyId(p as u32))
     }
 
+    /// An instance tree, without recursion (however deep the server's
+    /// is): each node waiting for its children on a stack of its own.
     fn node(&mut self) -> Result<Node> {
-        self.node_depth += 1;
-        if self.node_depth > MAX_NODE_DEPTH {
-            return Err(WireError::TooDeep);
+        let mut stack: Vec<(Node, usize)> = Vec::new();
+        let (mut node, mut left) = self.node_head()?;
+        loop {
+            if left > 0 {
+                stack.push((node, left - 1));
+                (node, left) = self.node_head()?;
+                continue;
+            }
+            match stack.pop() {
+                None => return Ok(node),
+                Some((mut parent, rest)) => {
+                    parent.children.push(node);
+                    (node, left) = (parent, rest);
+                }
+            }
         }
+    }
+
+    /// A node but its children, and how many follow it.
+    fn node_head(&mut self) -> Result<(Node, usize)> {
         let id = self.id()?;
         let class = match self.var()? {
             0 => NodeClass::Unknown(self.string()?),
@@ -1489,33 +1595,29 @@ impl<'a> Reader<'a> {
             }
         };
         let name = self.string()?;
-        let n = self.count(2)?;
-        let mut properties = Vec::with_capacity(n);
+        let (n, mut properties) = self.vec::<(PropertyId, Value)>(2)?;
         for _ in 0..n {
             properties.push((self.property()?, self.value()?));
         }
         let attributes = self.attributes()?;
-        let n = self.count(1)?;
-        let mut tags = Vec::with_capacity(n);
+        let (n, mut tags) = self.vec::<String>(1)?;
         for _ in 0..n {
             tags.push(self.string()?);
         }
-        // A node is at least 7 bytes.
-        let n = self.count(7)?;
-        let mut children = Vec::with_capacity(n);
-        for _ in 0..n {
-            children.push(self.node()?);
-        }
-        self.node_depth -= 1;
-        Ok(Node {
-            id,
-            class,
-            name,
-            properties,
-            attributes,
-            tags,
-            children,
-        })
+        // A node takes at least 8 bytes.
+        let (n, children) = self.vec::<Node>(8)?;
+        Ok((
+            Node {
+                id,
+                class,
+                name,
+                properties,
+                attributes,
+                tags,
+                children,
+            },
+            n,
+        ))
     }
 
     fn voxel(&mut self) -> Result<Voxel> {
@@ -1538,10 +1640,6 @@ impl<'a> Reader<'a> {
                     grid.put_stored_chunk(at, StoredChunk::Uniform(self.voxel()?));
                 }
                 1 => {
-                    self.dense_chunks += 1;
-                    if self.dense_chunks > MAX_DENSE_CHUNKS {
-                        return Err(WireError::Invalid("terrain chunk count"));
-                    }
                     dense.clear();
                     while dense.len() < CHUNK_LEN {
                         let run = self.var()?;
@@ -1628,16 +1726,20 @@ impl<'a> Reader<'a> {
             net::INSTANCE => NetValue::Instance(self.id()?),
             net::ENUM_ITEM => {
                 let e = self.var()?;
-                if e >= rook_reflection::database().enums().len() as u64 {
+                let db = rook_reflection::database();
+                if e >= db.enums().len() as u64 {
                     return Err(WireError::Invalid("enum"));
                 }
-                NetValue::EnumItem(EnumId(e as u16), self.var_u32()?)
+                let (e, value) = (EnumId(e as u16), self.var_u32()?);
+                if db.enum_info(e).item_name(value).is_none() {
+                    return Err(WireError::Invalid("enum item"));
+                }
+                NetValue::EnumItem(e, value)
             }
             net::DATA => NetValue::Data(self.value()?),
             net::TABLE => {
                 self.enter_net()?;
-                let n = self.count(2)?;
-                let mut entries = Vec::with_capacity(n);
+                let (n, mut entries) = self.vec::<(NetValue, NetValue)>(2)?;
                 for _ in 0..n {
                     entries.push((self.net()?, self.net()?));
                 }
@@ -1665,8 +1767,7 @@ impl<'a> Reader<'a> {
             },
             _ => return Err(WireError::Invalid("remote kind")),
         };
-        let n = self.count(1)?;
-        let mut args = Vec::with_capacity(n);
+        let (n, mut args) = self.vec::<NetValue>(1)?;
         for _ in 0..n {
             args.push(self.net()?);
         }
@@ -1685,16 +1786,14 @@ impl<'a> Reader<'a> {
             0 => ToClient::Remote(self.remote()?),
             1 => {
                 let time = self.f64()?;
-                let n = self.count(2)?;
-                let mut updates = Vec::with_capacity(n);
+                let (n, mut updates) = self.vec::<Update>(3)?;
                 for _ in 0..n {
                     updates.push(self.update()?);
                 }
                 ToClient::Updates { time, updates }
             }
             2 => {
-                let n = self.count(3)?;
-                let mut calls = Vec::with_capacity(n);
+                let (n, mut calls) = self.vec::<(InstanceId, EffectCall)>(3)?;
                 for _ in 0..n {
                     let id = self.id()?;
                     let call = match self.u8()? {
@@ -1710,8 +1809,7 @@ impl<'a> Reader<'a> {
             }
             3 => ToClient::ActivateTool(self.activation()?),
             4 => {
-                let n = self.count(2)?;
-                let mut parts = Vec::with_capacity(n);
+                let (n, mut parts) = self.vec::<InstanceId>(2)?;
                 for _ in 0..n {
                     parts.push(self.id()?);
                 }
